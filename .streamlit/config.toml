@@ -1,0 +1,7 @@
+[client]
+toolbarMode = "minimal"
+showSidebarNavigation = false
+
+[theme]
+primaryColor = "#2563EB"
+font = "sans serif"

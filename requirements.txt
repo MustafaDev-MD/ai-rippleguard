@@ -1,0 +1,14 @@
+streamlit
+pymupdf
+sentence-transformers
+transformers
+torch
+networkx
+sqlalchemy
+psycopg2-binary
+pandas
+plotly
+matplotlib
+python-dotenv
+bcrypt
+numpy
