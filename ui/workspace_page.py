@@ -107,16 +107,6 @@ def render_workspace_page(db: Session, workspace_id: int):
         return
 
     for d in docs:
-        c1, c2, c3, c4 = st.columns([3, 2, 1, 1])
-        c1.write(f"**{d.filename}**")
-        c2.write(f"Dept: `{d.department}`")
-        c3.write(f"{d.total_pages} pages")
-        if c4.button("Delete", key=f"del_doc_{d.id}"):
-            delete_document(db, d.id)
-            _rebuild_graph(db, workspace_id, EDGE_SIMILARITY_THRESHOLD)
-            st.rerun()
-
-    for d in docs:
         with st.container(border=True):
             c1, c2, c3, c4 = st.columns([3.5, 2, 1.2, 1])
             c1.markdown(f"**📄 {d.filename}**")

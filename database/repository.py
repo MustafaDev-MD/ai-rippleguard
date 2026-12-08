@@ -212,3 +212,6 @@ def get_workspace_reports(db: Session, workspace_id: int) -> List[ImpactReport]:
         .order_by(ImpactReport.created_at.desc())
         .all()
     )
+
+def get_user_by_id(db: Session, user_id: int):
+    return db.query(User).filter(User.id == user_id).first()
