@@ -22,9 +22,12 @@ logger = logging.getLogger(__name__)
 
 def render_impact_page(db: Session, workspace_id: int) -> None:
     st.header("Policy change prediction")
+    view_key = f"impact_view_{workspace_id}"
+    if st.session_state.get(view_key) is None:
+        st.session_state[view_key] = "Predict"
     view = st.segmented_control(
-        "Impact analysis view", ["Predict", "Training data"], default="Predict", required=True,
-        key=f"impact_view_{workspace_id}", label_visibility="collapsed",
+        "Impact analysis view", ["Predict", "Training data"], required=True,
+        key=view_key, label_visibility="collapsed",
     )
     if view == "Training data":
         _render_training(db, workspace_id)
