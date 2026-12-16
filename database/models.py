@@ -1,9 +1,10 @@
 from datetime import datetime
 from sqlalchemy import (
-    Column, Integer, String, Text, Float, DateTime, ForeignKey, CheckConstraint
+    Column, Integer, String, Text, Float, Date, DateTime, ForeignKey, CheckConstraint,
+    JSON, LargeBinary, UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import deferred, relationship
 from database.connection import Base
 
 
@@ -113,3 +114,47 @@ class ImpactFinding(Base):
     )
 
     report = relationship("ImpactReport", back_populates="findings")
+
+
+class ObservedImpactOutcome(Base):
+    __tablename__ = "observed_impact_outcomes"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "event_id", "clause_key"),
+        CheckConstraint("observed_impact IN ('No impact', 'Low', 'Medium', 'High')"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    workspace_id = Column(Integer, ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True)
+    event_id = Column(String(120), nullable=False)
+    observed_on = Column(Date, nullable=False)
+    change_description = Column(Text, nullable=False)
+    clause_key = Column(String(64), nullable=False)
+    clause_text = Column(Text, nullable=False)
+    observed_impact = Column(String(10), nullable=False)
+    outcome_notes = Column(Text, nullable=False)
+
+
+class TrainedImpactModel(Base):
+    __tablename__ = "trained_impact_models"
+
+    id = Column(Integer, primary_key=True)
+    workspace_id = Column(Integer, ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True)
+    dataset_fingerprint = Column(String(64), nullable=False)
+    checkpoint = deferred(Column(LargeBinary, nullable=False))
+    metrics = Column(JSON, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class LearnedImpactRun(Base):
+    __tablename__ = "learned_impact_runs"
+
+    id = Column(Integer, primary_key=True)
+    workspace_id = Column(Integer, ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True)
+    model_id = Column(Integer, ForeignKey("trained_impact_models.id", ondelete="CASCADE"), nullable=False)
+    change_description = Column(Text, nullable=False)
+    department = Column(String(100), nullable=True)
+    findings = deferred(Column(JSON, nullable=False))
+    narrative = Column(Text, nullable=True)
+    narrative_sources = deferred(Column(JSON, nullable=True))
+    generation_model = Column(String(255), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)

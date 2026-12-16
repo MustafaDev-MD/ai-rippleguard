@@ -11,7 +11,7 @@ def render_auth_page(db: Session, render_theme_popover=None):
             '<span style="font-size:1.6rem;">🛡️</span>'
             '<span style="font-size:1.3rem;font-weight:800;letter-spacing:-0.02em;">AI RippleGuard</span>'
             '<span style="font-size:0.75rem;font-weight:600;padding:0.22rem 0.65rem;border-radius:999px;'
-            'background:rgba(37,99,235,0.14);color:#2563EB;border:1px solid rgba(37,99,235,0.28);">'
+            'background:var(--rg-widget-selected);color:var(--rg-widget-accent);border:1px solid var(--rg-layout-border);">'
             'Enterprise Impact Engine</span></div>',
             unsafe_allow_html=True,
         )

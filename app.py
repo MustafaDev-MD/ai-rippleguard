@@ -1,14 +1,21 @@
 import hmac
 import hashlib
+import logging
+from collections import Counter
+from contextlib import nullcontext
+from html import escape
+
 import streamlit as st
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
 from database.connection import SessionLocal, init_db
-from database.models import User
+from database.models import User, Workspace
 from database.repository import (
     get_user_workspaces,
     create_workspace,
-    get_workspace_documents,
-    get_workspace_clauses,
-    get_workspace_edges,
+    update_workspace,
+    delete_workspace,
 )
 from ui.auth_page import render_auth_page
 from ui.workspace_page import render_workspace_page
@@ -17,6 +24,7 @@ from ui.impact_page import render_impact_page
 from ui.history_page import render_history_page
 
 SESSION_SECRET = b"ai-rippleguard-session-secret-key-2026"
+logger = logging.getLogger(__name__)
 
 
 def make_session_token(user_id: int) -> str:
@@ -41,212 +49,167 @@ st.set_page_config(
     page_title="AI RippleGuard | Change Impact Intelligence",
     page_icon="🛡️",
     layout="wide",
-    initial_sidebar_state="expanded" if has_session else "collapsed",
+    initial_sidebar_state="auto" if has_session else "collapsed",
 )
 
 init_db()
 
 NAV_ITEMS = [
-    ("ingest", "📄  Document Ingestion"),
-    ("graph", "🕸️  Dependency Graph"),
-    ("impact", "⚡  Impact Analysis"),
-    ("history", "🕒  Audit History"),
+    ("ingest", "Documents", ":material/description:"),
+    ("graph", "Dependency graph", ":material/account_tree:"),
+    ("impact", "Impact analysis", ":material/insights:"),
+    ("history", "History", ":material/history:"),
 ]
-VALID_NAV_KEYS = {k for k, _ in NAV_ITEMS}
+VALID_NAV_KEYS = {key for key, _, _ in NAV_ITEMS}
 VALID_THEMES = {"Light", "Dark", "System"}
 
 
-def render_theme_popover(key_suffix: str):
-    """Compact icon pills in sidebar, full label pills on auth header."""
-    current_mode = st.session_state.get("theme_mode", "Dark")
-    is_sidebar = key_suffix == "sidebar"
-    modes = [
-        ("Light", "☀️" if is_sidebar else "☀️ Light"),
-        ("Dark", "🌙" if is_sidebar else "🌙 Dark"),
-        ("System", "💻" if is_sidebar else "💻 System"),
-    ]
-    cols = st.columns(3, gap="small")
-    for col, (mode_val, label) in zip(cols, modes):
-        is_active = current_mode == mode_val
-        if col.button(
-            label,
-            key=f"theme_btn_{key_suffix}_{mode_val}",
-            type="primary" if is_active else "secondary",
-            use_container_width=True,
-            help=f"{mode_val} Theme",
-        ):
-            if not is_active:
-                st.session_state["theme_mode"] = mode_val
-                st.query_params["theme"] = mode_val
-                st.rerun()
+def render_theme_picker(location: str):
+    key = f"appearance_{location}"
+
+    def apply_theme() -> None:
+        mode = st.session_state[key]
+        st.session_state["theme_mode"] = mode
+        st.query_params["theme"] = mode
+
+    st.segmented_control(
+        "Appearance", ["Light", "Dark", "System"], required=True,
+        default=st.session_state["theme_mode"], key=key, on_change=apply_theme,
+        label_visibility="collapsed", width="stretch",
+    )
 
 
-def inject_theme_css(theme_mode: str, logged_in: bool):
-    if theme_mode == "Light":
-        bg_main = "#F5F3FF"
-        bg_card = "#FFFFFF"
-        bg_surface = "#F8F7FF"
-        border_col = "#DDD6FE"
-        text_primary = "#1E1B4B"
-        text_secondary = "#4C1D95"
-        placeholder_col = "#94A3B8"
-        banner_grad = "linear-gradient(135deg, #1E1B4B 0%, #3730A3 50%, #7C3AED 100%)"
-        card_shadow = "0 10px 28px rgba(76, 29, 149, 0.08)"
-        hero_bg = "linear-gradient(145deg, #FFFFFF 0%, #EEF2FF 55%, #EDE9FE 100%)"
-        hero_border = "#C4B5FD"
-        hero_pill_bg = "rgba(124, 58, 237, 0.1)"
-        hero_pill_border = "rgba(124, 58, 237, 0.28)"
-        hero_pill_text = "#6D28D9"
-        hero_h1 = "#1E1B4B"
-        hero_p = "#3730A3"
-        hero_box_bg = "rgba(255, 255, 255, 0.88)"
-        hero_box_border = "#DDD6FE"
-        hero_box_title = "#1E1B4B"
-        hero_box_sub = "#4338CA"
-        hero_tag_bg = "#EDE9FE"
-        hero_tag_text = "#5B21B6"
-        code_bg = "#EDE9FE"
-        code_text = "#5B21B6"
-        alert_bg = "#FEF2F2"
-        alert_text = "#991B1B"
-        system_media = ""
-    else:
-        bg_main = "#0B0D1A"
-        bg_card = "#121528"
-        bg_surface = "#1B1F38"
-        border_col = "#2E335A"
-        text_primary = "#F8FAFC"
-        text_secondary = "#A5B4FC"
-        placeholder_col = "#6B7280"
-        banner_grad = "linear-gradient(135deg, #1E1B4B 0%, #312E81 48%, #7C3AED 100%)"
-        card_shadow = "0 12px 32px rgba(15, 10, 40, 0.55)"
-        hero_bg = "linear-gradient(145deg, #0F1024 0%, #1E1B4B 52%, #6D28D9 100%)"
-        hero_border = "rgba(167, 139, 250, 0.25)"
-        hero_pill_bg = "rgba(139, 92, 246, 0.22)"
-        hero_pill_border = "rgba(167, 139, 250, 0.45)"
-        hero_pill_text = "#DDD6FE"
-        hero_h1 = "#FFFFFF"
-        hero_p = "#E0E7FF"
-        hero_box_bg = "rgba(255, 255, 255, 0.06)"
-        hero_box_border = "rgba(167, 139, 250, 0.18)"
-        hero_box_title = "#FFFFFF"
-        hero_box_sub = "#C7D2FE"
-        hero_tag_bg = "rgba(139, 92, 246, 0.22)"
-        hero_tag_text = "#EDE9FE"
-        code_bg = "#262B4D"
-        code_text = "#DDD6FE"
-        alert_bg = "#1E1B2E"
-        alert_text = "#FCA5A5"
-        system_media = ""
-        if theme_mode == "System":
-            system_media = """
-            @media (prefers-color-scheme: light) {
-                .stApp, [data-testid="stAppViewContainer"] {
-                    background-color: #F5F3FF !important;
-                    color: #1E1B4B !important;
-                }
-                .block-container h1, .block-container h2, .block-container h3,
-                .block-container p, .block-container label, .block-container span {
-                    color: #1E1B4B !important;
-                }
-                .stCaption, [data-testid="stCaptionContainer"] p {
-                    color: #4C1D95 !important;
-                }
-                [data-testid="stMetric"],
-                [data-testid="stExpander"],
-                [data-testid="stExpander"] details,
-                [data-testid="stForm"] {
-                    background-color: #FFFFFF !important;
-                    border-color: #DDD6FE !important;
-                    color: #1E1B4B !important;
-                }
-                [data-testid="stExpander"] summary,
-                [data-testid="stExpander"] summary * {
-                    background-color: #F8F7FF !important;
-                    color: #1E1B4B !important;
-                }
-                [data-testid="stTextInputRootElement"],
-                [data-baseweb="input"],
-                [data-baseweb="input"] > div,
-                [data-baseweb="base-input"],
-                .stTextInput input,
-                .stTextArea textarea,
-                [data-testid="stSelectbox"] div[data-baseweb="select"],
-                [data-testid="stSelectbox"] div[data-baseweb="select"] > div,
-                [data-testid="stSelectbox"] div[data-baseweb="select"] > div > div,
-                div[data-baseweb="select"],
-                div[data-baseweb="select"] > div,
-                div[data-baseweb="select"] > div > div {
-                    background-color: #F8F7FF !important;
-                    color: #1E1B4B !important;
-                    -webkit-text-fill-color: #1E1B4B !important;
-                    border-color: #DDD6FE !important;
-                }
-                [data-testid="stSelectbox"] div[data-baseweb="select"] *,
-                div[data-baseweb="select"] span,
-                div[data-baseweb="select"] div {
-                    color: #1E1B4B !important;
-                }
-                [data-testid="stFileUploaderDropzone"],
-                [data-testid="stFileUploaderDropzone"] section,
-                [data-testid="stFileUploaderDropzone"] button,
-                [data-testid="stFileUploaderFile"],
-                [data-testid="stFileUploaderFile"] > div,
-                [data-testid="stFileUploaderFileData"],
-                .block-container button[data-testid="stBaseButton-secondary"],
-                .block-container .stButton > button:not([data-testid="stBaseButton-primary"]),
-                .stDownloadButton > button {
-                    background-color: #F8F7FF !important;
-                    color: #1E1B4B !important;
-                    border-color: #DDD6FE !important;
-                }
-                [data-testid="stFileUploaderFileName"],
-                [data-testid="stFileUploaderFileData"] *,
-                [data-testid="stFileUploaderFile"] small,
-                [data-testid="stFileUploaderFile"] span,
-                .block-container button[data-testid="stBaseButton-secondary"] *,
-                .block-container .stButton > button:not([data-testid="stBaseButton-primary"]) * {
-                    color: #1E1B4B !important;
-                }
-                code {
-                    background-color: #EDE9FE !important;
-                    color: #5B21B6 !important;
-                }
-                [data-testid="stException"],
-                [data-testid="stException"] > div,
-                [data-testid="stAlert"],
-                [data-testid="stAlert"] > div,
-                [data-testid="stAlertContainer"],
-                div[role="alert"] {
-                    background-color: #FEF2F2 !important;
-                    border-color: #EF4444 !important;
-                }
-                [data-testid="stException"] *,
-                [data-testid="stAlert"] *,
-                [data-testid="stAlertContainer"] *,
-                div[role="alert"] * {
-                    color: #991B1B !important;
-                }
-                .rg-hero-card {
-                    background: linear-gradient(145deg, #FFFFFF 0%, #EEF2FF 55%, #EDE9FE 100%) !important;
-                    border-color: #C4B5FD !important;
-                }
-                .rg-hero-card h1, .rg-hero-box-title {
-                    color: #1E1B4B !important;
-                }
-                .rg-hero-card p, .rg-hero-box-sub {
-                    color: #3730A3 !important;
-                }
-                .rg-hero-box {
-                    background: rgba(255, 255, 255, 0.88) !important;
-                    border-color: #DDD6FE !important;
-                }
-                .rg-hero-tag {
-                    background: #EDE9FE !important;
-                    color: #5B21B6 !important;
-                }
-            }
-            """
+LIGHT_THEME = {
+    "color-scheme": "light",
+    "page": "#EEF0F8",
+    "page-wash": "radial-gradient(ellipse at 87% 2%, #DCE2F9 0%, transparent 55%), radial-gradient(ellipse at 4% 66%, #E7E0F4 0%, transparent 52%)",
+    "sidebar": "linear-gradient(180deg, #EEF0FA, #E6EAF8)",
+    "sidebar-control": "#F0F2FB",
+    "widget-panel": "#F6F7FC",
+    "widget-bg": "#EDF0FA",
+    "layout-border": "#CED2E8",
+    "panel-fill": "linear-gradient(145deg, rgba(255,255,255,0.82), rgba(233,238,252,0.68))",
+    "panel-edge": "rgba(105,119,171,0.25)",
+    "panel-highlight": "rgba(255,255,255,0.80)",
+    "panel-inset": "rgba(213,222,248,0.34)",
+    "widget-text": "#222644",
+    "secondary-text": "#4A4A76",
+    "widget-muted": "#505675",
+    "widget-border": "#7882A8",
+    "widget-accent": "#304997",
+    "widget-selected": "#DCE5FB",
+    "dataframe-filter": "none",
+    "card-shadow": "0 6px 20px rgba(84, 55, 137, 0.09)",
+    "banner": "linear-gradient(135deg, #1E1B4B 0%, #3730A3 50%, #7C3AED 100%)",
+    "primary": "linear-gradient(135deg, #326EE6 0%, #5558E0 48%, #7C3AED 100%)",
+    "hero": "radial-gradient(ellipse at 8% 0%, #E2E9FB 0%, transparent 60%), linear-gradient(138deg, #F5F6FD 4%, #E9E9FA 64%, #E4DCF5 100%)",
+    "hero-border": "#C4C5E7",
+    "hero-pill-bg": "rgba(91, 72, 163, 0.1)",
+    "hero-pill-border": "rgba(91, 72, 163, 0.27)",
+    "hero-box-bg": "rgba(248, 249, 255, 0.68)",
+    "code-bg": "#E5E2F7",
+    "code-text": "#4F3B96",
+    "alert-bg": "#F4E8EF",
+    "alert-text": "#762A49",
+}
+
+DARK_THEME = {
+    "color-scheme": "dark",
+    "page": "#0B0D1A",
+    "page-wash": "radial-gradient(ellipse at 86% 3%, rgba(54,74,154,0.28) 0%, transparent 56%), radial-gradient(ellipse at 12% 68%, rgba(90,49,135,0.18) 0%, transparent 59%)",
+    "sidebar": "linear-gradient(180deg, #0D0F21, #151836)",
+    "sidebar-control": "#1B1F40",
+    "widget-panel": "#121528",
+    "widget-bg": "#1B1F38",
+    "layout-border": "#2E335A",
+    "panel-fill": "linear-gradient(145deg, rgba(36,46,82,0.72), rgba(19,23,44,0.83))",
+    "panel-edge": "rgba(126,148,215,0.27)",
+    "panel-highlight": "rgba(195,210,255,0.09)",
+    "panel-inset": "rgba(108,128,206,0.12)",
+    "widget-text": "#F8FAFC",
+    "secondary-text": "#C7D2FE",
+    "widget-muted": "#A9B5CF",
+    "widget-border": "#707B9E",
+    "widget-accent": "#C4B5FD",
+    "widget-selected": "#30234F",
+    "dataframe-filter": "invert(0.91) hue-rotate(180deg)",
+    "card-shadow": "0 10px 26px rgba(48, 25, 84, 0.34)",
+    "banner": "linear-gradient(135deg, #1E1B4B 0%, #312E81 48%, #7C3AED 100%)",
+    "primary": "linear-gradient(135deg, #326EE6 0%, #5558E0 48%, #7C3AED 100%)",
+    "hero": "radial-gradient(ellipse at 5% 0%, #273458 0%, transparent 60%), linear-gradient(145deg, #171B32 0%, #272146 62%, #3D2A61 100%)",
+    "hero-border": "#544778",
+    "hero-pill-bg": "rgba(162, 137, 231, 0.16)",
+    "hero-pill-border": "rgba(162, 137, 231, 0.33)",
+    "hero-box-bg": "rgba(228, 221, 255, 0.08)",
+    "code-bg": "#352F5A",
+    "code-text": "#DED0FF",
+    "alert-bg": "#3B2640",
+    "alert-text": "#F4BED8",
+}
+
+
+def inject_theme_css(theme_mode: str, logged_in: bool, compact_sidebar: bool = False):
+    def theme_rule(palette: dict) -> str:
+        declarations = "\n".join(f"--rg-{name}: {value};" for name, value in palette.items())
+        return f":root {{ {declarations} }}"
+
+    theme_styles = theme_rule(LIGHT_THEME if theme_mode == "Light" else DARK_THEME)
+    if theme_mode == "System":
+        theme_styles += f"@media (prefers-color-scheme: light) {{ {theme_rule(LIGHT_THEME)} }}"
+
+    compact_styles = """
+    @media (min-width: 769px) {
+        section[data-testid="stSidebar"][data-collapsed="false"] {
+            width: var(--rg-rail-width) !important;
+            min-width: var(--rg-rail-width) !important;
+            max-width: var(--rg-rail-width) !important;
+        }
+        section[data-testid="stSidebar"] [data-testid="stSidebarContent"] {
+            padding-inline: 0 !important;
+            scrollbar-gutter: auto !important;
+        }
+        section[data-testid="stSidebar"] [data-testid="stSidebarResizeHandle"] { display: none !important; }
+        section[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] {
+            padding-inline: 0.5rem !important;
+        }
+        [data-testid="stSidebarUserContent"] :is(.stButton, .stPopover) {
+            display: grid;
+            justify-items: center;
+            width: 100% !important;
+        }
+        [data-testid="stSidebarUserContent"] :is(.stButton button, button[data-testid="stPopoverButton"]) {
+            justify-content: center !important;
+            align-items: center;
+            padding: 0 !important;
+            width: var(--rg-rail-control) !important;
+            min-width: var(--rg-rail-control);
+            min-height: var(--rg-rail-control);
+            margin-inline: auto !important;
+        }
+        [data-testid="stSidebarUserContent"] button[data-testid="stPopoverButton"] > div {
+            justify-content: center;
+            gap: 0;
+        }
+        [data-testid="stSidebarUserContent"] button[data-testid="stPopoverButton"] > div > [aria-hidden="true"] {
+            display: none;
+        }
+        [data-testid="stSidebarUserContent"] :is(.stButton button, button[data-testid="stPopoverButton"]) [data-testid="stMarkdownContainer"],
+        section[data-testid="stSidebar"] .rg-sidebar-brand .rg-brand-text,
+        section[data-testid="stSidebar"] .st-key-workspace_preferences [data-testid="stCaptionContainer"] {
+            position: absolute;
+            width: 1px;
+            height: 1px;
+            margin: -1px;
+            overflow: hidden;
+            clip-path: inset(50%);
+            white-space: nowrap;
+        }
+        section[data-testid="stSidebar"] .rg-sidebar-brand { justify-content: center; }
+        section[data-testid="stSidebar"] :is(.st-key-workspace_switcher, .st-key-workspace_preferences) {
+            margin-inline: 0;
+        }
+    }
+    """ if compact_sidebar else ""
 
     hide_sidebar_on_auth = """
         section[data-testid="stSidebar"],
@@ -259,6 +222,14 @@ def inject_theme_css(theme_mode: str, logged_in: bool):
     st.markdown(
         f"""
         <style>
+        {theme_styles}
+        :root {{
+            color-scheme: var(--rg-color-scheme);
+            --rg-panel-radius: 1rem;
+            --rg-panel-padding: clamp(0.9rem, 1.55vw, 1.25rem);
+            --rg-rail-width: 4.75rem;
+            --rg-rail-control: 2.75rem;
+        }}
         /* Hide Deploy button, MainMenu, heading anchor links & footer */
         .stAppDeployButton,
         [data-testid="stAppDeployButton"],
@@ -280,7 +251,7 @@ def inject_theme_css(theme_mode: str, logged_in: bool):
             display: inline-flex !important;
             align-items: center !important;
             justify-content: center !important;
-            background: linear-gradient(135deg, #1E1B4B 0%, #4F46E5 100%) !important;
+            background: var(--rg-primary) !important;
             border: 1px solid #8B5CF6 !important;
             border-radius: 10px !important;
             padding: 6px 10px !important;
@@ -297,28 +268,41 @@ def inject_theme_css(theme_mode: str, logged_in: bool):
 
         /* Main Canvas */
         .stApp, [data-testid="stAppViewContainer"] {{
-            background-color: {bg_main} !important;
-            color: {text_primary} !important;
+            background-color: var(--rg-page) !important;
+            color: var(--rg-widget-text) !important;
         }}
+        [data-testid="stAppViewContainer"] {{ background-image: var(--rg-page-wash); }}
 
-        .block-container {{
-            padding-top: 1.4rem !important;
-            padding-bottom: 2.5rem !important;
+        :is(.block-container, [data-testid="stMainBlockContainer"]) {{
+            padding: 2.35rem clamp(1.15rem, 3.2vw, 3.5rem) 2.5rem !important;
             max-width: 1340px;
         }}
+        @media (max-width: 768px) {{
+            :is(.block-container, [data-testid="stMainBlockContainer"]):has(.st-key-workspace_banner) {{
+                padding: 3.65rem 1rem 1.75rem !important;
+            }}
+        }}
+        .st-key-workspace_content [data-testid="stHeading"] :is(h2, h3) {{
+            margin: 0;
+            padding: 0;
+        }}
+        .st-key-workspace_content {{ gap: clamp(1rem, 1.6vw, 1.5rem) !important; }}
 
         .block-container h1, .block-container h2, .block-container h3,
         .block-container p, .block-container label, .block-container span {{
-            color: {text_primary} !important;
+            color: var(--rg-widget-text) !important;
         }}
         .stCaption, [data-testid="stCaptionContainer"] p {{
-            color: {text_secondary} !important;
+            color: var(--rg-secondary-text) !important;
+        }}
+        [data-testid="stCaptionContainer"] {{
+            opacity: 1 !important;
         }}
 
         /* Inline code pills (Dept: Finance, etc.) */
         code {{
-            background-color: {code_bg} !important;
-            color: {code_text} !important;
+            background-color: var(--rg-code-bg) !important;
+            color: var(--rg-code-text) !important;
             padding: 0.2rem 0.55rem !important;
             border-radius: 6px !important;
             font-weight: 600 !important;
@@ -331,7 +315,7 @@ def inject_theme_css(theme_mode: str, logged_in: bool):
         [data-testid="stAlert"] > div,
         [data-testid="stAlertContainer"],
         div[role="alert"] {{
-            background-color: {alert_bg} !important;
+            background-color: var(--rg-alert-bg) !important;
             border-color: #EF4444 !important;
             border-radius: 12px !important;
         }}
@@ -339,7 +323,7 @@ def inject_theme_css(theme_mode: str, logged_in: bool):
         [data-testid="stAlert"] *,
         [data-testid="stAlertContainer"] *,
         div[role="alert"] * {{
-            color: {alert_text} !important;
+            color: var(--rg-alert-text) !important;
         }}
         [data-testid="stException"] pre,
         [data-testid="stException"] pre *,
@@ -350,17 +334,17 @@ def inject_theme_css(theme_mode: str, logged_in: bool):
 
         /* Theme-Adaptive Auth Hero Showcase Card */
         .rg-hero-card {{
-            background: {hero_bg} !important;
+            background: var(--rg-hero) !important;
             border-radius: 20px;
             padding: 2.3rem 2.1rem;
-            box-shadow: {card_shadow};
-            border: 1px solid {hero_border} !important;
+            box-shadow: var(--rg-card-shadow);
+            border: 1px solid var(--rg-hero-border) !important;
         }}
         .rg-hero-pill {{
             display: inline-block;
-            background: {hero_pill_bg};
-            border: 1px solid {hero_pill_border};
-            color: {hero_pill_text} !important;
+            background: var(--rg-hero-pill-bg);
+            border: 1px solid var(--rg-hero-pill-border);
+            color: var(--rg-widget-accent) !important;
             font-size: 0.75rem;
             font-weight: 700;
             letter-spacing: 0.06em;
@@ -370,125 +354,221 @@ def inject_theme_css(theme_mode: str, logged_in: bool):
             margin-bottom: 1.1rem;
         }}
         .rg-hero-card h1 {{
-            color: {hero_h1} !important;
+            color: var(--rg-widget-text) !important;
             font-size: 1.95rem;
             line-height: 1.22;
             font-weight: 800;
             margin: 0 0 0.85rem 0;
         }}
         .rg-hero-card p {{
-            color: {hero_p} !important;
+            color: var(--rg-secondary-text) !important;
             font-size: 0.95rem;
             line-height: 1.6;
             margin-bottom: 1.5rem;
         }}
         .rg-hero-box {{
-            background: {hero_box_bg};
-            border: 1px solid {hero_box_border};
+            background: var(--rg-hero-box-bg);
+            border: 1px solid var(--rg-layout-border);
             border-radius: 12px;
             padding: 0.85rem 1.05rem;
         }}
         .rg-hero-box-title {{
             font-weight: 700;
-            color: {hero_box_title} !important;
+            color: var(--rg-widget-text) !important;
             font-size: 0.92rem;
         }}
         .rg-hero-box-sub {{
-            color: {hero_box_sub} !important;
+            color: var(--rg-secondary-text) !important;
             font-size: 0.82rem;
             margin-top: 0.2rem;
         }}
         .rg-hero-tag {{
-            background: {hero_tag_bg};
-            color: {hero_tag_text} !important;
+            background: var(--rg-widget-selected);
+            color: var(--rg-widget-accent) !important;
             font-size: 0.74rem;
             font-weight: 600;
             padding: 0.3rem 0.7rem;
             border-radius: 6px;
         }}
 
-        /* Top Banner */
-        .rg-banner {{
-            background: {banner_grad};
-            padding: 1.35rem 1.8rem;
-            border-radius: 16px;
-            margin-bottom: 1.5rem;
-            box-shadow: 0 12px 28px -6px rgba(76, 29, 149, 0.3);
-            display: flex;
-            justify-content: space-between;
+        .st-key-workspace_banner {{
+            background: var(--rg-banner);
+            box-shadow: 0 12px 30px -14px rgba(108, 73, 166, 0.55);
+            border: 1px solid rgba(155, 158, 248, 0.24);
+            border-radius: var(--rg-panel-radius);
+            padding: 1rem clamp(0.8rem, 2vw, 1.5rem);
+            container: workspace-banner / inline-size;
+        }}
+        .st-key-workspace_banner [data-testid="stHorizontalBlock"] {{
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) max-content;
             align-items: center;
-            border: 1px solid rgba(196, 181, 253, 0.2);
+            gap: 0.85rem;
         }}
-        .rg-banner-title {{
-            font-size: 1.6rem;
-            font-weight: 700;
-            letter-spacing: -0.02em;
-            color: #FFFFFF !important;
+        .st-key-workspace_banner [data-testid="stColumn"] {{ width: auto !important; min-width: 0; }}
+        @container workspace-banner (max-width: 33rem) {{
+            .st-key-workspace_banner [data-testid="stHorizontalBlock"] {{ grid-template-columns: minmax(0, 1fr); }}
+            .st-key-workspace_banner .st-key-appearance_workspace {{ margin-inline-start: 0; }}
+        }}
+        .rg-workspace-heading {{
+            display: flex;
+            flex-direction: column;
+            gap: 0.35rem;
+            overflow-wrap: anywhere;
+        }}
+        .rg-workspace-heading > span {{
+            color: #F5F0FF !important;
+            font-size: 0.75rem;
+            line-height: 1.25;
+            font-weight: 650;
+        }}
+        .rg-workspace-heading h1 {{
+            color: #F9F8FF !important;
+            font-size: clamp(1.35rem, 2.7vw, 2rem);
+            line-height: 1.2;
             margin: 0;
+            padding: 0;
+            letter-spacing: -0.025em;
         }}
-        .rg-banner-sub {{
-            font-size: 0.92rem;
-            color: #E0E7FF !important;
-            margin-top: 0.25rem;
+        .rg-workspace-heading p {{
+            color: #F5F0FF !important;
+            margin: 0;
+            font-size: 0.875rem;
+            line-height: 1.4;
         }}
-        .rg-badge {{
-            background: rgba(255, 255, 255, 0.14);
-            border: 1px solid rgba(255, 255, 255, 0.28);
-            padding: 0.45rem 0.95rem;
-            border-radius: 999px;
-            font-size: 0.82rem;
-            font-weight: 600;
-            color: #FFFFFF !important;
+        .st-key-appearance_workspace {{
+            --rg-widget-bg: #312B60;
+            --rg-widget-text: #F2EEFF;
+            --rg-widget-border: #9B8AD2;
+            --rg-widget-accent: #F4EEFF;
+            --rg-widget-selected: #6251A0;
+        }}
+        .st-key-appearance_workspace, .st-key-appearance_auth {{
+            width: max-content;
+            max-width: 100%;
+            margin-left: auto;
+        }}
+        @media (max-width: 768px) {{
+            .st-key-appearance_workspace, .st-key-appearance_auth {{ margin-left: 0; }}
+            .st-key-sidebar_size {{ display: none !important; }}
         }}
 
-        /* Cards, Forms & Expander Header Fix */
-        [data-testid="stMetric"],
-        [data-testid="stExpander"],
-        [data-testid="stExpander"] details,
-        [data-testid="stForm"] {{
-            background-color: {bg_card} !important;
-            border: 1px solid {border_col} !important;
-            border-radius: 14px !important;
-            box-shadow: {card_shadow} !important;
-            color: {text_primary} !important;
-            overflow: hidden !important;
+        /* One surface treatment for the workspace panels, including native forms and expanders. */
+        :is(.st-key-document_upload, .st-key-document_library, .st-key-dependency_inspector, .st-key-impact_prediction),
+        .st-key-workspace_content [data-testid="stMetric"],
+        [data-testid="stForm"], [data-testid="stExpander"] > details,
+        [data-testid="stPlotlyChart"] {{
+            background: var(--rg-panel-fill) !important;
+            border: 1px solid var(--rg-panel-edge) !important;
+            border-radius: var(--rg-panel-radius) !important;
+            box-shadow: inset 0 1px 0 var(--rg-panel-highlight), var(--rg-card-shadow) !important;
+            backdrop-filter: blur(14px);
+            color: var(--rg-widget-text) !important;
+        }}
+        :is(.st-key-document_upload, .st-key-document_library, .st-key-dependency_inspector, .st-key-impact_prediction) {{
+            padding: var(--rg-panel-padding);
+        }}
+        .st-key-document_upload {{ container: document-upload / inline-size; }}
+        @container document-upload (max-width: 39rem) {{
+            .st-key-document_upload_actions [data-testid="stHorizontalBlock"] {{
+                display: grid;
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                gap: 0.65rem;
+            }}
+            .st-key-document_upload_actions [data-testid="stColumn"] {{ width: 100% !important; min-width: 0; }}
+            .st-key-document_upload_actions [data-testid="stColumn"]:first-child {{ grid-column: 1 / -1; }}
+        }}
+        @container document-upload (max-width: 17rem) {{
+            .st-key-document_upload_actions [data-testid="stHorizontalBlock"] {{ grid-template-columns: minmax(0, 1fr); }}
+        }}
+        .st-key-workspace_content [data-testid="stMetric"] {{
+            padding: 0.85rem var(--rg-panel-padding) !important;
+            min-height: 5.4rem;
+        }}
+        @media (max-width: 640px) {{
+            .st-key-document_overview [data-testid="stHorizontalBlock"] {{
+                display: grid;
+                grid-template-columns: repeat(3, minmax(0, 1fr));
+                gap: 0.45rem;
+            }}
+            .st-key-document_overview [data-testid="stColumn"] {{ width: 100% !important; min-width: 0; }}
+            .st-key-workspace_content .st-key-document_overview [data-testid="stMetric"] {{
+                padding: 0.55rem !important;
+                min-height: 5.65rem;
+            }}
+            .st-key-document_overview [data-testid="stMetricLabel"] {{ min-height: 2.1rem; }}
+            .st-key-document_overview [data-testid="stMetricLabel"] p {{
+                font-size: 0.68rem !important;
+                letter-spacing: 0;
+                white-space: normal;
+            }}
+            .st-key-document_overview [data-testid="stMetricValue"] div {{ font-size: 1.4rem !important; }}
+        }}
+        .st-key-document_library [class*="st-key-document_row_"] {{
+            padding: 0.55rem 0;
+            border-top: 1px solid var(--rg-panel-edge);
+        }}
+        .st-key-document_library [class*="st-key-document_row_"] [data-testid="stHorizontalBlock"] {{
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) auto;
+            align-items: center;
+            gap: 0.75rem;
+        }}
+        .st-key-document_library [class*="st-key-document_row_"] [data-testid="stColumn"] {{
+            width: auto !important;
+            min-width: 0;
+            overflow-wrap: anywhere;
+        }}
+        .rg-document-name {{ font-weight: 650; }}
+        .rg-document-meta {{
+            margin-top: 0.2rem;
+            color: var(--rg-widget-muted);
+            font-size: 0.8rem;
+        }}
+        [data-testid="stExpander"] details[open] > summary {{
+            border-bottom: 1px solid var(--rg-panel-edge) !important;
         }}
         [data-testid="stExpander"] summary {{
-            background-color: {bg_surface} !important;
-            color: {text_primary} !important;
-            padding: 0.75rem 1rem !important;
-            border-bottom: 1px solid {border_col} !important;
+            background: var(--rg-panel-inset) !important;
+            color: var(--rg-widget-text) !important;
+            padding: 0.8rem var(--rg-panel-padding) !important;
+            border-bottom: 0 !important;
+        }}
+        [data-testid="stExpander"] [data-testid="stForm"] {{
+            background: transparent !important;
+            border: 0 !important;
+            box-shadow: none !important;
+            backdrop-filter: none;
+            padding: 0 !important;
         }}
         [data-testid="stExpander"] summary *,
         [data-testid="stExpander"] summary span,
         [data-testid="stExpander"] summary p,
         [data-testid="stExpander"] summary svg {{
-            color: {text_primary} !important;
-            fill: {text_primary} !important;
+            color: var(--rg-widget-text) !important;
+            fill: var(--rg-widget-text) !important;
             font-weight: 600 !important;
-        }}
-        [data-testid="stMetric"] {{
-            padding: 1.1rem 1.3rem !important;
         }}
         [data-testid="stMetricLabel"] p {{
             font-size: 0.8rem !important;
             font-weight: 700 !important;
-            color: {text_secondary} !important;
+            color: var(--rg-secondary-text) !important;
             text-transform: uppercase;
             letter-spacing: 0.05em;
         }}
         [data-testid="stMetricValue"] div {{
             font-size: 1.85rem !important;
             font-weight: 800 !important;
-            color: {text_primary} !important;
+            color: var(--rg-widget-text) !important;
         }}
 
         /* Tabs Active Indicator */
-        button[data-baseweb="tab"][aria-selected="true"] {{
-            color: #7C3AED !important;
+        [role="tab"][aria-selected="true"],
+        [role="tab"][aria-selected="true"] [data-testid="stMarkdownContainer"] p {{
+            color: var(--rg-widget-accent) !important;
         }}
-        div[data-baseweb="tab-highlight"] {{
-            background: linear-gradient(90deg, #3B82F6 0%, #7C3AED 100%) !important;
+        [data-baseweb="tab-highlight"], [data-testid="stTabHighlight"] {{
+            background: var(--rg-widget-accent) !important;
         }}
 
         /* Deep Input, Selectbox & Password Eye Button Fix */
@@ -497,19 +577,19 @@ def inject_theme_css(theme_mode: str, logged_in: bool):
         [data-baseweb="input"] > div,
         [data-baseweb="base-input"],
         [data-baseweb="base-input"] > div {{
-            background-color: {bg_surface} !important;
-            color: {text_primary} !important;
+            background-color: var(--rg-widget-bg) !important;
+            color: var(--rg-widget-text) !important;
         }}
         [data-testid="stTextInputRootElement"],
         [data-baseweb="input"] {{
-            border: 1px solid {border_col} !important;
+            border: 1px solid var(--rg-layout-border) !important;
             border-radius: 10px !important;
             overflow: hidden !important;
         }}
         .stTextInput input {{
-            background-color: {bg_surface} !important;
-            color: {text_primary} !important;
-            -webkit-text-fill-color: {text_primary} !important;
+            background-color: var(--rg-widget-bg) !important;
+            color: var(--rg-widget-text) !important;
+            -webkit-text-fill-color: var(--rg-widget-text) !important;
             border: none !important;
             box-shadow: none !important;
         }}
@@ -520,25 +600,25 @@ def inject_theme_css(theme_mode: str, logged_in: bool):
         div[data-baseweb="select"],
         div[data-baseweb="select"] > div,
         div[data-baseweb="select"] > div > div {{
-            background-color: {bg_surface} !important;
-            color: {text_primary} !important;
-            border-color: {border_col} !important;
+            background-color: var(--rg-widget-bg) !important;
+            color: var(--rg-widget-text) !important;
+            border-color: var(--rg-layout-border) !important;
             border-radius: 10px !important;
         }}
         [data-testid="stSelectbox"] div[data-baseweb="select"] *,
         div[data-baseweb="select"] span,
         div[data-baseweb="select"] div {{
-            color: {text_primary} !important;
+            color: var(--rg-widget-text) !important;
         }}
         [data-testid="stSelectbox"] div[data-baseweb="select"] svg,
         div[data-baseweb="select"] svg {{
-            color: {text_secondary} !important;
-            fill: {text_secondary} !important;
+            color: var(--rg-secondary-text) !important;
+            fill: var(--rg-secondary-text) !important;
         }}
         .stTextInput input::placeholder,
         .stTextArea textarea::placeholder {{
-            color: {placeholder_col} !important;
-            -webkit-text-fill-color: {placeholder_col} !important;
+            color: var(--rg-widget-muted) !important;
+            -webkit-text-fill-color: var(--rg-widget-muted) !important;
             opacity: 1 !important;
         }}
 
@@ -547,93 +627,93 @@ def inject_theme_css(theme_mode: str, logged_in: bool):
         [data-baseweb="input"] button,
         [data-baseweb="base-input"] button {{
             background: transparent !important;
-            color: {text_secondary} !important;
+            color: var(--rg-secondary-text) !important;
             border: none !important;
             box-shadow: none !important;
         }}
         [data-testid="stTextInputRootElement"] button:hover,
         [data-baseweb="input"] button:hover {{
             background: transparent !important;
-            color: {text_primary} !important;
+            color: var(--rg-widget-text) !important;
         }}
         [data-testid="stTextInputRootElement"] button svg,
         [data-baseweb="input"] button svg {{
-            fill: {text_secondary} !important;
+            fill: var(--rg-secondary-text) !important;
         }}
         [data-testid="stTextInputRootElement"] button:hover svg,
         [data-baseweb="input"] button:hover svg {{
-            fill: {text_primary} !important;
+            fill: var(--rg-widget-text) !important;
         }}
 
         /* Dropdown Menus (Selectbox Popover) */
         ul[data-baseweb="menu"],
         div[data-baseweb="popover"] > div {{
-            background-color: {bg_card} !important;
-            border: 1px solid {border_col} !important;
-            color: {text_primary} !important;
+            background-color: var(--rg-widget-panel) !important;
+            border: 1px solid var(--rg-layout-border) !important;
+            color: var(--rg-widget-text) !important;
         }}
         ul[data-baseweb="menu"] li,
         ul[data-baseweb="menu"] li * {{
-            color: {text_primary} !important;
+            color: var(--rg-widget-text) !important;
         }}
         ul[data-baseweb="menu"] li:hover {{
-            background-color: {bg_surface} !important;
+            background-color: var(--rg-widget-bg) !important;
         }}
 
         /* File Uploader, Upload Button & Uploaded File Pill Fix */
         [data-testid="stFileUploaderDropzone"],
         [data-testid="stFileUploaderDropzone"] section {{
-            background-color: {bg_surface} !important;
-            border: 1.5px dashed #7C3AED !important;
+            background: var(--rg-panel-inset) !important;
+            border: 1px dashed var(--rg-widget-border) !important;
             border-radius: 12px !important;
         }}
         [data-testid="stFileUploaderDropzone"] * {{
-            color: {text_primary} !important;
+            color: var(--rg-widget-text) !important;
         }}
         [data-testid="stFileUploaderDropzone"] button {{
-            background-color: {bg_card} !important;
-            color: {text_primary} !important;
-            border: 1px solid {border_col} !important;
+            background-color: var(--rg-widget-panel) !important;
+            color: var(--rg-widget-text) !important;
+            border: 1px solid var(--rg-layout-border) !important;
             border-radius: 8px !important;
         }}
         [data-testid="stFileUploaderDropzone"] button * {{
-            color: {text_primary} !important;
+            color: var(--rg-widget-text) !important;
         }}
         [data-testid="stFileUploaderFile"],
         [data-testid="stFileUploaderFile"] > div,
         [data-testid="stFileUploaderFileData"],
         .uploadedFile {{
-            background-color: {bg_card} !important;
-            border: 1px solid {border_col} !important;
+            background-color: var(--rg-widget-panel) !important;
+            border: 1px solid var(--rg-layout-border) !important;
             border-radius: 10px !important;
-            color: {text_primary} !important;
+            color: var(--rg-widget-text) !important;
         }}
         [data-testid="stFileUploaderFileName"],
         [data-testid="stFileUploaderFileData"] *,
         [data-testid="stFileUploaderFile"] small,
         [data-testid="stFileUploaderFile"] span,
         [data-testid="stFileUploaderFile"] div {{
-            color: {text_primary} !important;
+            color: var(--rg-widget-text) !important;
         }}
         [data-testid="stFileUploaderDeleteBtn"] button,
         [data-testid="stFileUploaderFile"] button {{
             background-color: transparent !important;
-            color: {text_secondary} !important;
+            color: var(--rg-secondary-text) !important;
             border: none !important;
         }}
         [data-testid="stFileUploaderDeleteBtn"] svg,
         [data-testid="stFileUploaderFile"] svg {{
-            fill: {text_secondary} !important;
-            color: {text_secondary} !important;
+            fill: var(--rg-secondary-text) !important;
+            color: var(--rg-secondary-text) !important;
         }}
 
         /* Secondary Buttons */
         button[data-testid="stBaseButton-secondary"],
         .stButton > button:not([data-testid="stBaseButton-primary"]):not([kind="primary"]),
         .stDownloadButton > button {{
-            background-color: {bg_surface} !important;
-            color: {text_primary} !important;
-            border: 1px solid {border_col} !important;
+            background-color: var(--rg-widget-bg) !important;
+            color: var(--rg-widget-text) !important;
+            border: 1px solid var(--rg-layout-border) !important;
             border-radius: 10px !important;
             font-weight: 600 !important;
             font-size: 0.84rem !important;
@@ -642,7 +722,7 @@ def inject_theme_css(theme_mode: str, logged_in: bool):
         button[data-testid="stBaseButton-secondary"] *,
         .stButton > button:not([data-testid="stBaseButton-primary"]):not([kind="primary"]) *,
         .stDownloadButton > button * {{
-            color: {text_primary} !important;
+            color: var(--rg-widget-text) !important;
         }}
         button[data-testid="stBaseButton-secondary"]:hover,
         .stButton > button:not([data-testid="stBaseButton-primary"]):not([kind="primary"]):hover,
@@ -654,7 +734,7 @@ def inject_theme_css(theme_mode: str, logged_in: bool):
         button[data-testid="stBaseButton-primary"],
         .stButton > button[kind="primary"],
         .stFormSubmitButton > button {{
-            background: linear-gradient(135deg, #3B82F6 0%, #6366F1 48%, #7C3AED 100%) !important;
+            background: var(--rg-primary) !important;
             color: #FFFFFF !important;
             border: 1px solid #7C3AED !important;
             border-radius: 10px !important;
@@ -663,93 +743,371 @@ def inject_theme_css(theme_mode: str, logged_in: bool):
             padding: 0.5rem 1.1rem !important;
             box-shadow: 0 4px 16px rgba(124, 58, 237, 0.35) !important;
         }}
+        section[data-testid="stSidebar"] {{
+            background: var(--rg-sidebar) !important;
+            color: var(--rg-widget-text) !important;
+            border-right: 1px solid var(--rg-panel-edge) !important;
+            color-scheme: inherit;
+        }}
+        section[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] {{
+            padding: 1.2rem 1rem 1.5rem !important;
+        }}
+        @media (min-width: 769px) {{
+            section[data-testid="stSidebar"] [data-testid="stSidebarHeader"] {{ display: none !important; }}
+            section[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] {{
+                padding-top: 2.25rem !important;
+            }}
+        }}
+        section[data-testid="stSidebar"] [data-testid="stWidgetLabel"],
+        section[data-testid="stSidebar"] [data-testid="stWidgetLabel"] p {{
+            color: var(--rg-widget-text) !important;
+        }}
+        section[data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {{
+            color: var(--rg-widget-muted) !important;
+        }}
+        .rg-sidebar-brand {{
+            display: flex;
+            align-items: center;
+            gap: 0.55rem;
+            font-size: 1.05rem;
+            font-weight: 750;
+            color: var(--rg-widget-text);
+            margin: 0.1rem 0 0.4rem;
+        }}
+        .rg-brand-icon {{
+            display: grid;
+            place-items: center;
+            width: 2rem;
+            height: 2rem;
+            border-radius: 0.55rem;
+            color: var(--rg-widget-accent);
+            background: var(--rg-widget-selected);
+        }}
+        .st-key-workspace_switcher {{
+            padding-bottom: 0.5rem;
+            border-bottom: 1px solid var(--rg-panel-edge);
+        }}
+        .st-key-workspace_preferences {{
+            padding-top: 0.65rem;
+            border-top: 1px solid var(--rg-panel-edge);
+        }}
+        .st-key-workspace_navigation button,
+        .st-key-workspace_switcher .stButton button,
+        .st-key-signout_btn button {{
+            justify-content: flex-start !important;
+            text-align: left !important;
+            min-height: 2.5rem;
+            padding: 0.45rem 0.65rem !important;
+        }}
+        section[data-testid="stSidebar"] button[data-testid="stBaseButton-secondary"] {{
+            background: var(--rg-sidebar-control) !important;
+            border-color: var(--rg-layout-border) !important;
+        }}
+        section[data-testid="stSidebar"] button[data-testid="stBaseButton-secondary"],
+        section[data-testid="stSidebar"] button[data-testid="stBaseButton-secondary"] * {{
+            color: var(--rg-widget-text) !important;
+        }}
+        section[data-testid="stSidebar"] button[data-testid="stBaseButton-secondary"]:hover {{
+            background: var(--rg-widget-bg) !important;
+            border-color: var(--rg-widget-border) !important;
+        }}
+        section[data-testid="stSidebar"] button[data-testid="stBaseButton-primary"] {{
+            background: var(--rg-primary) !important;
+            border-color: #7651D4 !important;
+            box-shadow: 0 6px 18px -9px rgba(125, 68, 216, 0.8) !important;
+        }}
+        @media (min-width: 769px) {{
+            [data-testid="stSidebarCollapseButton"] {{ display: none !important; }}
+        }}
+        [data-testid="stSidebarCollapseButton"] {{
+            opacity: 1 !important;
+            visibility: visible !important;
+        }}
+        [data-testid="stSidebarCollapseButton"] button {{
+            color: var(--rg-widget-accent) !important;
+        }}
+
+        {compact_styles}
+
         button[data-testid="stBaseButton-primary"] *,
         .stButton > button[kind="primary"] *,
         .stFormSubmitButton > button * {{
             color: #FFFFFF !important;
         }}
 
-        /* Modern SaaS Left Sidebar & Full-Width Navigation Tabs */
-        section[data-testid="stSidebar"] {{
-            background: linear-gradient(180deg, #0D0F21 0%, #151836 100%) !important;
-            border-right: 1px solid #2A2E57 !important;
-        }}
-        section[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] {{
-            padding-top: 1.2rem !important;
-            padding-bottom: 1.5rem !important;
-        }}
-        section[data-testid="stSidebar"] h1,
-        section[data-testid="stSidebar"] h2,
-        section[data-testid="stSidebar"] h3,
-        section[data-testid="stSidebar"] p,
-        section[data-testid="stSidebar"] span,
-        section[data-testid="stSidebar"] label {{
-            color: #F8FAFC !important;
-        }}
-        section[data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {{
-            color: #A5B4FC !important;
-        }}
-
-        section[data-testid="stSidebar"] .stButton > button {{
-            justify-content: flex-start !important;
-            text-align: left !important;
-            padding: 0.62rem 0.95rem !important;
-            border-radius: 10px !important;
-            font-size: 0.9rem !important;
-            transition: all 0.18s ease !important;
-        }}
-        section[data-testid="stSidebar"] button[data-testid="stBaseButton-secondary"],
-        section[data-testid="stSidebar"] .stButton > button:not([data-testid="stBaseButton-primary"]) {{
-            background-color: #1B1F40 !important;
-            border: 1px solid #333866 !important;
-            color: #E2E8F0 !important;
-        }}
-        section[data-testid="stSidebar"] button[data-testid="stBaseButton-secondary"] *,
-        section[data-testid="stSidebar"] .stButton > button:not([data-testid="stBaseButton-primary"]) * {{
-            color: #E2E8F0 !important;
-        }}
-        section[data-testid="stSidebar"] button[data-testid="stBaseButton-secondary"]:hover,
-        section[data-testid="stSidebar"] .stButton > button:not([data-testid="stBaseButton-primary"]):hover {{
-            background-color: rgba(124, 58, 237, 0.28) !important;
-            border-color: #8B5CF6 !important;
+        section[data-testid="stSidebar"] button[data-testid="stBaseButton-primary"],
+        section[data-testid="stSidebar"] button[data-testid="stBaseButton-primary"] * {{
             color: #FFFFFF !important;
         }}
-
-        /* Sidebar Theme Icon Buttons — Dark Indigo Surface */
-        section[data-testid="stSidebar"] [data-testid="stHorizontalBlock"] .stButton > button {{
-            justify-content: center !important;
-            padding: 0.42rem 0.2rem !important;
+        [data-testid="stDialog"] [role="dialog"], [data-testid="stDialog"][role="dialog"] {{
+            background: var(--rg-panel-fill) !important;
+            color: var(--rg-widget-text) !important;
+            border: 1px solid var(--rg-panel-edge);
+            border-radius: var(--rg-panel-radius);
+            backdrop-filter: blur(22px);
+        }}
+        [data-testid="stDialog"] [role="dialog"] h2,
+        [data-testid="stDialog"] [role="dialog"] [data-testid="stWidgetLabel"] p,
+        [data-testid="stDialog"] button[aria-label="Close"] {{
+            color: var(--rg-widget-text) !important;
+        }}
+        [data-testid="stDialog"] [data-testid="stForm"] {{
+            padding: 0 !important;
+            background: transparent !important;
+            border: 0 !important;
+            box-shadow: none !important;
+        }}
+        .st-key-cancel_workspace button, .st-key-confirm_workspace_delete button {{
+            background: var(--rg-widget-bg) !important;
+            border-color: var(--rg-layout-border) !important;
+            box-shadow: none !important;
+        }}
+        .st-key-cancel_workspace button, .st-key-cancel_workspace button *,
+        .st-key-confirm_workspace_delete button, .st-key-confirm_workspace_delete button * {{
+            color: var(--rg-widget-text) !important;
+        }}
+        [data-testid="stPopoverBody"], [data-testid="stToast"], .stTooltipContent {{
+            background: var(--rg-widget-panel) !important;
+            color: var(--rg-widget-text) !important;
+            border: 1px solid var(--rg-panel-edge) !important;
+        }}
+        [data-testid="stPopoverBody"]:has(.st-key-workspace_picker) {{
+            min-width: min(17rem, calc(100vw - 2rem));
+        }}
+        [data-testid="stPopoverBody"] label, [data-testid="stPopoverBody"] label p,
+        [data-testid="stToast"] p, .stTooltipContent p {{ color: var(--rg-widget-text) !important; }}
+        [data-testid="stToastContainer"] {{
+            top: auto !important;
+            bottom: 1rem !important;
+            pointer-events: none;
+        }}
+        [data-testid="stToast"] {{ pointer-events: none; }}
+        [data-testid="stToast"] button {{ pointer-events: auto; }}
+        [data-testid="stPopoverButton"] {{
+            background: var(--rg-widget-bg) !important;
+            border-color: var(--rg-layout-border) !important;
+            color: var(--rg-widget-text) !important;
+        }}
+        [data-testid="stPopoverButton"] [data-testid="stMarkdownContainer"] p,
+        [data-testid="stPopoverButton"] [data-testid="stIconMaterial"] {{
+            color: var(--rg-widget-text) !important;
         }}
 
-        /* Sidebar Selectbox & Arrow Wrapper Fix */
-        section[data-testid="stSidebar"] div[data-baseweb="select"],
-        section[data-testid="stSidebar"] div[data-baseweb="select"] > div,
-        section[data-testid="stSidebar"] div[data-baseweb="select"] > div > div,
-        section[data-testid="stSidebar"] [data-testid="stExpander"],
-        section[data-testid="stSidebar"] [data-testid="stExpander"] summary {{
-            background-color: #1B1F40 !important;
-            border-color: #333866 !important;
-            color: #F8FAFC !important;
+        [data-testid="stTextInputRootElement"], .stTextArea textarea,
+        [data-testid="stNumberInput"] input, [data-testid="stDateInputField"],
+        [data-testid="stSelectbox"] [role="group"]:has([role="combobox"]),
+        button[data-variant="segmented_control"] {{
+            background-color: var(--rg-widget-bg) !important;
+            border-color: var(--rg-widget-border) !important;
+            color: var(--rg-widget-text) !important;
         }}
-        section[data-testid="stSidebar"] div[data-baseweb="select"] svg {{
-            fill: #A5B4FC !important;
-            color: #A5B4FC !important;
+        [data-testid="stSelectbox"] [role="combobox"],
+        [data-testid="stSelectbox"] button[aria-haspopup="listbox"],
+        [data-testid="stDateInputCalendarButton"] {{
+            background: transparent !important;
+            color: var(--rg-widget-text) !important;
         }}
-        section[data-testid="stSidebar"] [data-testid="stTextInputRootElement"],
-        section[data-testid="stSidebar"] [data-baseweb="input"],
-        section[data-testid="stSidebar"] [data-baseweb="input"] > div,
-        section[data-testid="stSidebar"] input {{
-            background-color: #0D0F21 !important;
-            border-color: #333866 !important;
-            color: #F8FAFC !important;
-            -webkit-text-fill-color: #F8FAFC !important;
+        [data-testid="stSelectbox"] [role="combobox"]::placeholder {{
+            color: var(--rg-widget-muted) !important;
+            opacity: 1 !important;
         }}
-
-        {system_media}
+        [data-testid="stDateInputField"] span {{
+            color: var(--rg-widget-text) !important;
+        }}
+        [data-testid="stTooltipIcon"] button,
+        [data-testid="stTooltipIcon"] button svg {{
+            color: var(--rg-widget-muted) !important;
+        }}
+        [data-testid="stSelectbox"] [role="combobox"] *,
+        button[data-variant="segmented_control"] * {{
+            color: inherit !important;
+        }}
+        button[data-variant="segmented_control"][aria-checked="true"] {{
+            background-color: var(--rg-widget-selected) !important;
+            border-color: var(--rg-widget-accent) !important;
+            color: var(--rg-widget-accent) !important;
+        }}
+        .st-key-appearance_workspace button[data-variant="segmented_control"][aria-checked="true"],
+        .st-key-appearance_auth button[data-variant="segmented_control"][aria-checked="true"] {{
+            background: var(--rg-primary) !important;
+            border-color: #7651D4 !important;
+            color: #FFFFFF !important;
+        }}
+        button:focus-visible, input:focus-visible, textarea:focus-visible,
+        summary:focus-visible, [data-testid="stDateInputField"] [role="spinbutton"]:focus-visible {{
+            outline: 2px solid var(--rg-widget-accent) !important;
+            outline-offset: 2px;
+        }}
+        [data-testid="stTextInputRootElement"]:focus-within,
+        [data-testid="stDateInputField"]:focus-within,
+        [data-testid="stSelectbox"] [role="group"]:focus-within {{
+            border-color: var(--rg-widget-accent) !important;
+        }}
+        /* The dataframe grid paints its cells on a canvas using Streamlit's native theme. */
+        [data-testid="stDataFrame"] .stDataFrameGlideDataEditor canvas {{
+            filter: var(--rg-dataframe-filter);
+        }}
+        [data-testid="stDataFrameResizable"] {{
+            border-color: var(--rg-panel-edge) !important;
+        }}
+        [data-testid="stPlotlyChart"] .modebar-btn path {{
+            fill: var(--rg-widget-muted);
+        }}
         </style>
         """,
         unsafe_allow_html=True,
     )
+
+
+@st.dialog("New workspace")
+def render_create_workspace(user_id: int) -> None:
+    st.caption("Keep related PDFs, dependency links and impact analyses together.")
+    with st.form("create_workspace", border=False):
+        name = st.text_input("Workspace name", placeholder="e.g., Vendor payments review", max_chars=150)
+        description = st.text_area("Description (optional)", placeholder="What is this workspace for?", max_chars=500)
+        cancel_col, submit_col = st.columns([1, 2])
+        submitted = submit_col.form_submit_button("Create workspace", type="primary", width="stretch")
+        cancelled = cancel_col.form_submit_button("Cancel", key="cancel_workspace", width="stretch")
+
+    if cancelled:
+        st.rerun()
+    if not submitted:
+        return
+    if not name.strip():
+        st.warning("Enter a workspace name.")
+        return
+
+    try:
+        with SessionLocal() as db:
+            workspace = create_workspace(db, user_id, name, description)
+            workspace_id = workspace.id
+    except SQLAlchemyError:
+        logger.exception("Failed to create a workspace for user %s", user_id)
+        st.error("The workspace could not be saved. Try again in a moment.")
+        return
+
+    st.session_state["new_workspace_id"] = workspace_id
+    st.session_state["active_nav"] = "ingest"
+    st.rerun()
+
+
+@st.dialog("Manage workspace")
+def render_manage_workspace(user_id: int, workspace_id: int, current_name: str, current_description: str) -> None:
+    with st.form("edit_workspace", border=False):
+        name = st.text_input("Workspace name", value=current_name, max_chars=150)
+        description = st.text_area("Description (optional)", value=current_description, max_chars=500)
+        save = st.form_submit_button("Save changes", type="primary", width="stretch")
+    if save:
+        if not name.strip():
+            st.warning("Enter a workspace name.")
+        else:
+            try:
+                with SessionLocal() as db:
+                    saved = update_workspace(db, user_id, workspace_id, name, description)
+            except SQLAlchemyError:
+                logger.exception("Failed to update workspace %s", workspace_id)
+                st.error("Changes could not be saved. Try again in a moment.")
+            else:
+                if saved:
+                    st.session_state["notice"] = "Workspace changes saved."
+                    st.rerun()
+                st.error("This workspace is no longer available.")
+
+    with st.expander("Delete workspace"):
+        st.warning("Deleting this workspace permanently removes its documents, training data and analyses.")
+        with st.form("delete_workspace", border=False):
+            confirmed = st.checkbox("I want to permanently delete this workspace and its data.")
+            remove = st.form_submit_button("Delete workspace", key="confirm_workspace_delete", width="stretch")
+        if remove:
+            if not confirmed:
+                st.warning("Confirm the deletion before continuing.")
+                return
+            try:
+                with SessionLocal() as db:
+                    removed = delete_workspace(db, user_id, workspace_id)
+            except SQLAlchemyError:
+                logger.exception("Failed to delete workspace %s", workspace_id)
+                st.error("The workspace could not be deleted. Try again in a moment.")
+                return
+            if not removed:
+                st.error("This workspace is no longer available.")
+                return
+            st.session_state["notice"] = "Workspace deleted."
+            st.session_state["active_nav"] = "ingest"
+            st.rerun()
+
+
+def render_workspace_sidebar(db: Session, user: dict) -> Workspace | None:
+    compact = st.session_state.get("sidebar_compact", False)
+    workspaces = {workspace.id: workspace for workspace in get_user_workspaces(db, user["id"])}
+    created_id = st.session_state.pop("new_workspace_id", None)
+    if created_id in workspaces:
+        st.session_state["workspace_picker"] = created_id
+    elif st.session_state.get("workspace_picker") not in workspaces:
+        requested_id = st.query_params.get("workspace")
+        st.session_state["workspace_picker"] = next(
+            (workspace_id for workspace_id in workspaces if str(workspace_id) == requested_id),
+            next(iter(workspaces), None),
+        )
+
+    name_counts = Counter(workspace.name for workspace in workspaces.values())
+    names = {
+        workspace.id: f"{workspace.name} · #{workspace.id}" if name_counts[workspace.name] > 1 else workspace.name
+        for workspace in workspaces.values()
+    }
+
+    with st.sidebar:
+        st.markdown(
+            '<div class="rg-sidebar-brand"><span class="rg-brand-icon" aria-hidden="true">🛡</span>'
+            '<span class="rg-brand-text">AI RippleGuard</span></div>',
+            unsafe_allow_html=True,
+        )
+        toggle_label = "Expand sidebar" if compact else "Minimize sidebar"
+        toggle_icon = ":material/left_panel_open:" if compact else ":material/left_panel_close:"
+        if st.button(toggle_label, icon=toggle_icon, key="sidebar_size", help=toggle_label if compact else None, width="stretch"):
+            st.session_state["sidebar_compact"] = not compact
+            st.rerun()
+        with st.container(key="workspace_switcher"):
+            picker = st.popover("Switch workspace", icon=":material/folder_open:", width="stretch") if compact else nullcontext()
+            with picker:
+                selected_id = st.selectbox(
+                    "Workspace", list(workspaces), key="workspace_picker", format_func=names.__getitem__,
+                    placeholder="No workspaces yet",
+                )
+            if st.button("New workspace", icon=":material/add:", key="new_workspace", help="New workspace", width="stretch"):
+                render_create_workspace(user["id"])
+            selected = workspaces.get(selected_id)
+            if st.button(
+                "Manage workspace", icon=":material/settings:", key="manage_workspace",
+                help="Edit or delete the selected workspace", disabled=selected is None, width="stretch",
+            ) and selected is not None:
+                render_manage_workspace(user["id"], selected.id, selected.name, selected.description or "")
+
+        with st.container(key="workspace_navigation", gap="small"):
+            for nav_key, nav_label, nav_icon in NAV_ITEMS:
+                is_active = st.session_state["active_nav"] == nav_key
+                if st.button(
+                    nav_label, key=f"nav_btn_{nav_key}", icon=nav_icon, help=nav_label if compact else None,
+                    type="primary" if is_active else "secondary", width="stretch",
+                ) and not is_active:
+                    st.session_state["active_nav"] = nav_key
+                    st.query_params["tab"] = nav_key
+                    st.rerun()
+
+        with st.container(key="workspace_preferences"):
+            st.caption(user["full_name"])
+            if st.button("Sign out", icon=":material/logout:", key="signout_btn", help="Sign out" if compact else None, width="stretch"):
+                st.query_params.clear()
+                st.session_state.clear()
+                st.rerun()
+
+    if selected_id is not None and st.query_params.get("workspace") != str(selected_id):
+        st.query_params["workspace"] = selected_id
+    elif selected_id is None and "workspace" in st.query_params:
+        del st.query_params["workspace"]
+    if created_id in workspaces:
+        st.toast(f"{workspaces[created_id].name} is ready.", icon=":material/check_circle:")
+    return workspaces.get(selected_id)
 
 
 def main():
@@ -778,10 +1136,12 @@ def main():
                     }
 
         user = st.session_state.get("user")
-        inject_theme_css(st.session_state["theme_mode"], logged_in=bool(user))
+        inject_theme_css(st.session_state["theme_mode"], bool(user), st.session_state.get("sidebar_compact", False))
+        if notice := st.session_state.pop("notice", None):
+            st.toast(notice)
 
         if not user:
-            render_auth_page(db, render_theme_popover)
+            render_auth_page(db, render_theme_picker)
             return
 
         # Keep signed session token, active tab & theme synced in URL across F5 refreshes
@@ -793,93 +1153,32 @@ def main():
         if st.query_params.get("theme") != st.session_state["theme_mode"]:
             st.query_params["theme"] = st.session_state["theme_mode"]
 
-        with st.sidebar:
-            st.markdown(
-                '<div style="display:flex;align-items:center;gap:0.55rem;margin-bottom:0.15rem;">'
-                '<span style="font-size:1.5rem;">🛡️</span>'
-                '<span style="font-size:1.25rem;font-weight:800;color:#FFFFFF;">AI RippleGuard</span>'
-                '</div>',
-                unsafe_allow_html=True,
-            )
-            st.caption(f"Analyst: **{user['full_name']}**")
-            render_theme_popover("sidebar")
-
-            st.markdown("<div style='height:0.6rem;'></div>", unsafe_allow_html=True)
-
-            workspaces = get_user_workspaces(db, user["id"])
-            ws_map = {ws.name: ws for ws in workspaces}
-            selected_ws_name = st.selectbox("ACTIVE WORKSPACE", list(ws_map.keys()))
-            active_ws = ws_map[selected_ws_name]
-
-            with st.expander("➕ New Workspace"):
-                new_ws_name = st.text_input("Workspace Name", key="new_ws_input", placeholder="e.g., HR & Compliance")
-                if st.button("Create Workspace", key="create_ws_btn", type="primary", use_container_width=True):
-                    if new_ws_name.strip():
-                        create_workspace(db, user["id"], new_ws_name.strip())
-                        st.rerun()
-
-            st.markdown(
-                "<div style='font-size:0.72rem;font-weight:700;letter-spacing:0.08em;"
-                "color:#818CF8;margin:0.9rem 0 0.4rem 0.2rem;'>NAVIGATION</div>",
-                unsafe_allow_html=True,
-            )
-
-            for nav_key, nav_label in NAV_ITEMS:
-                is_active = st.session_state["active_nav"] == nav_key
-                if st.button(
-                    nav_label,
-                    key=f"nav_btn_{nav_key}",
-                    type="primary" if is_active else "secondary",
-                    use_container_width=True,
-                ):
-                    if not is_active:
-                        st.session_state["active_nav"] = nav_key
-                        st.query_params["tab"] = nav_key
-                        st.rerun()
-
-            st.markdown("<div style='height:0.8rem;'></div>", unsafe_allow_html=True)
-            docs_count = len(get_workspace_documents(db, active_ws.id))
-            clauses_count = len(get_workspace_clauses(db, active_ws.id))
-            edges_count = len(get_workspace_edges(db, active_ws.id))
-
-            st.markdown(
-                f"""
-                <div style="background:rgba(124,58,237,0.12);border:1px solid rgba(139,92,246,0.28);
-                            border-radius:10px;padding:0.65rem 0.85rem;margin-bottom:0.75rem;font-size:0.78rem;color:#DDD6FE;">
-                    <strong>Workspace Index</strong><br/>
-                    {docs_count} Docs · {clauses_count} Clauses · {edges_count} Links
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-
-            if st.button("🚪  Sign Out", key="signout_btn", type="secondary", use_container_width=True):
-                st.query_params.clear()
-                st.session_state.clear()
-                st.rerun()
-
-        st.markdown(
-            f"""
-            <div class="rg-banner">
-                <div>
-                    <div class="rg-banner-title">AI RippleGuard</div>
-                    <div class="rg-banner-sub">Hidden Dependency Detection &amp; Change Impact Intelligence</div>
-                </div>
-                <div class="rg-badge">Workspace: {active_ws.name}</div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
+        active_ws = render_workspace_sidebar(db, user)
+        with st.container(key="workspace_banner"):
+            workspace_col, appearance_col = st.columns([2, 1], vertical_alignment="center")
+            with workspace_col:
+                name = escape(active_ws.name) if active_ws is not None else "Workspaces"
+                description = escape(active_ws.description) if active_ws is not None and active_ws.description else ""
+                st.html(
+                    f'<div class="rg-workspace-heading"><span>Workspace</span><h1>{name}</h1>'
+                    + (f'<p>{description}</p>' if description else "") + "</div>"
+                )
+            with appearance_col:
+                render_theme_picker("workspace")
+        if active_ws is None:
+            st.info("Create a workspace to start adding documents and running impact analysis.")
+            return
 
         active_nav = st.session_state["active_nav"]
-        if active_nav == "ingest":
-            render_workspace_page(db, active_ws.id)
-        elif active_nav == "graph":
-            render_network_page(db, active_ws.id)
-        elif active_nav == "impact":
-            render_impact_page(db, active_ws.id, active_ws.name)
-        elif active_nav == "history":
-            render_history_page(db, active_ws.id)
+        with st.container(key="workspace_content", gap="medium"):
+            if active_nav == "ingest":
+                render_workspace_page(db, active_ws.id)
+            elif active_nav == "graph":
+                render_network_page(db, active_ws.id)
+            elif active_nav == "impact":
+                render_impact_page(db, active_ws.id)
+            elif active_nav == "history":
+                render_history_page(db, active_ws.id)
     finally:
         db.close()
 

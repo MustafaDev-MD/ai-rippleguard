@@ -1,0 +1,15 @@
+{
+  "name": "ai-rippleguard-static-demo",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "vite build --base=./"
+  },
+  "dependencies": {
+    "@huggingface/transformers": "4.3.2"
+  },
+  "devDependencies": {
+    "vite": "8.4.2"
+  }
+}

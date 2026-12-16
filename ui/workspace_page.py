@@ -1,3 +1,5 @@
+from html import escape
+
 import streamlit as st
 from sqlalchemy.orm import Session
 from config import EDGE_SIMILARITY_THRESHOLD
@@ -23,30 +25,31 @@ def _rebuild_graph(db: Session, workspace_id: int, threshold: float):
 
 
 def render_workspace_page(db: Session, workspace_id: int):
-    st.header("Document Ingestion & Dependency Indexing")
+    st.header("Documents")
+    overview = st.empty()
 
-    with st.expander("Upload Organizational PDFs (Policies, SOPs, BRDs, SLAs)", expanded=True):
-        col1, col2 = st.columns([2, 1])
-        with col1:
-            uploaded_files = st.file_uploader(
-                "Select one or more PDF files",
-                type=["pdf"],
-                accept_multiple_files=True,
-            )
-        with col2:
-            department = st.selectbox(
-                "Document Department Tag",
-                ["Finance", "Operations", "Compliance", "Customer Support", "HR", "IT & Security", "Procurement", "General"],
-            )
-            sim_threshold = st.slider(
-                "Dependency Edge Threshold",
-                min_value=0.45,
-                max_value=0.85,
-                value=float(EDGE_SIMILARITY_THRESHOLD),
-                step=0.02,
-            )
+    with st.container(key="document_upload"):
+        st.subheader("Upload policy PDFs")
+        uploaded_files = st.file_uploader("PDF files", type=["pdf"], accept_multiple_files=True)
+        with st.container(key="document_upload_actions"):
+            department_col, settings_col, action_col = st.columns([2, 1.3, 1.5], vertical_alignment="bottom")
+            with department_col:
+                department = st.selectbox(
+                    "Department",
+                    ["Finance", "Operations", "Compliance", "Customer Support", "HR", "IT & Security", "Procurement", "General"],
+                    help="Applies to every PDF in this upload.",
+                )
+            with settings_col:
+                with st.popover("Graph settings", icon=":material/tune:", width="stretch"):
+                    sim_threshold = st.slider(
+                        "Link threshold", min_value=0.45, max_value=0.85,
+                        value=float(EDGE_SIMILARITY_THRESHOLD), step=0.02,
+                        help="A higher threshold links only more similar clauses.",
+                    )
+            with action_col:
+                index_clicked = st.button("Index PDFs", type="primary", icon=":material/upload_file:", width="stretch")
 
-        if st.button("Process & Index Uploaded PDFs", type="primary"):
+        if index_clicked:
             if not uploaded_files:
                 st.warning("Please upload at least one PDF file first.")
             else:
@@ -92,27 +95,37 @@ def render_workspace_page(db: Session, workspace_id: int):
                     total_c, total_e = _rebuild_graph(db, workspace_id, sim_threshold)
                     st.success(f"Dependency network updated: **{total_c} clauses** and **{total_e} cross-document links**.")
 
-    st.subheader("Indexed Documents")
     docs = get_workspace_documents(db, workspace_id)
     clauses = get_workspace_clauses(db, workspace_id)
     edges = get_workspace_edges(db, workspace_id)
 
-    m1, m2, m3 = st.columns(3)
-    m1.metric("Uploaded Documents", len(docs))
-    m2.metric("Indexed Clauses", len(clauses))
-    m3.metric("Detected Dependencies", len(edges))
+    with overview.container():
+        with st.container(key="document_overview"):
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Documents", len(docs))
+            m2.metric("Indexed clauses", len(clauses))
+            m3.metric("Dependency links", len(edges))
 
     if not docs:
-        st.info("No documents uploaded in this workspace yet.")
         return
 
-    for d in docs:
-        with st.container(border=True):
-            c1, c2, c3, c4 = st.columns([3.5, 2, 1.2, 1])
-            c1.markdown(f"**📄 {d.filename}**")
-            c2.markdown(f"Department: **`{d.department}`**")
-            c3.markdown(f"Pages: **{d.total_pages}**")
-            if c4.button("🗑️ Delete", key=f"del_doc_{d.id}", use_container_width=True):
-                delete_document(db, d.id)
-                _rebuild_graph(db, workspace_id, EDGE_SIMILARITY_THRESHOLD)
-                st.rerun()
+    with st.container(key="document_library", gap="small"):
+        st.subheader("Indexed documents")
+        for doc in docs:
+            with st.container(key=f"document_row_{doc.id}"):
+                details, actions = st.columns([5, 1], vertical_alignment="center")
+                with details:
+                    pages = "page" if doc.total_pages == 1 else "pages"
+                    department = escape(doc.department or "General")
+                    st.html(
+                        '<div>'
+                        f'<div class="rg-document-name">{escape(doc.filename)}</div>'
+                        f'<div class="rg-document-meta">{department} · {doc.total_pages} {pages}</div>'
+                        '</div>'
+                    )
+                if actions.button("Delete", icon=":material/delete:", key=f"del_doc_{doc.id}"):
+                    notice = f"Deleted {doc.filename}."
+                    delete_document(db, doc.id)
+                    _rebuild_graph(db, workspace_id, EDGE_SIMILARITY_THRESHOLD)
+                    st.session_state["notice"] = notice
+                    st.rerun()

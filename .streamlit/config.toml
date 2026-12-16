@@ -3,5 +3,12 @@ toolbarMode = "minimal"
 showSidebarNavigation = false
 
 [theme]
-primaryColor = "#2563EB"
+base = "light"
+primaryColor = "#304997"
+backgroundColor = "#F6F7FC"
+secondaryBackgroundColor = "#EDF0FA"
+textColor = "#222644"
+borderColor = "#CED2E8"
+dataframeHeaderBackgroundColor = "#E4E7F6"
+dataframeHeaderTextColor = "#454A72"
 font = "sans serif"

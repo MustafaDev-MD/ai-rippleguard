@@ -1,8 +1,10 @@
+import os
 import re
 from typing import List, Dict, Any
 import numpy as np
 from sentence_transformers import SentenceTransformer
 from config import EMBEDDING_MODEL
+from engines.local_models import local_model_path
 
 _model_instance = None
 
@@ -16,7 +18,11 @@ DEPARTMENT_KEYWORDS = [
 def get_embedding_model() -> SentenceTransformer:
     global _model_instance
     if _model_instance is None:
-        _model_instance = SentenceTransformer(EMBEDDING_MODEL)
+        folder = local_model_path(
+            EMBEDDING_MODEL, "EMBEDDING_MODEL", default_namespace="sentence-transformers",
+            cache_dir=os.getenv("SENTENCE_TRANSFORMERS_HOME"),
+        )
+        _model_instance = SentenceTransformer(folder, local_files_only=True)
     return _model_instance
 
 

@@ -44,6 +44,21 @@ def create_workspace(db: Session, user_id: int, name: str, description: str = ""
     return ws
 
 
+def update_workspace(db: Session, user_id: int, workspace_id: int, name: str, description: str) -> bool:
+    changed = db.query(Workspace).filter_by(id=workspace_id, user_id=user_id).update({
+        Workspace.name: name.strip(),
+        Workspace.description: description.strip(),
+    })
+    db.commit()
+    return changed == 1
+
+
+def delete_workspace(db: Session, user_id: int, workspace_id: int) -> bool:
+    removed = db.query(Workspace).filter_by(id=workspace_id, user_id=user_id).delete()
+    db.commit()
+    return removed == 1
+
+
 def document_exists(db: Session, workspace_id: int, file_hash: str) -> bool:
     return (
         db.query(Document)

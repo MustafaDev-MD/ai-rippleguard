@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="description"
+      content="Explore semantic policy-change impact analysis in your browser."
+    />
+    <title>AI RippleGuard</title>
+  </head>
+  <body>
+    <main class="shell">
+      <header class="hero">
+        <p class="eyebrow">POLICY CHANGE INTELLIGENCE</p>
+        <h1>AI RippleGuard</h1>
+        <p class="lede">
+          See how a proposed policy change can ripple through connected clauses,
+          teams, and workflows.
+        </p>
+      </header>
+
+      <section class="panel" aria-labelledby="analysis-heading">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">INTERACTIVE DEMO</p>
+            <h2 id="analysis-heading">Analyze a proposed change</h2>
+          </div>
+          <span class="model-badge">MiniLM · runs in your browser</span>
+        </div>
+
+        <label for="change-input">Proposed policy change</label>
+        <textarea
+          id="change-input"
+          rows="3"
+          placeholder="For example: Require vendors to report security incidents within 24 hours."
+        ></textarea>
+
+        <label for="clauses-input">
+          Add policy clauses <span class="optional">(optional)</span>
+        </label>
+        <textarea
+          id="clauses-input"
+          rows="4"
+          placeholder="Paste clauses to compare with the sample policies. Separate clauses with a blank line."
+        ></textarea>
+
+        <div class="actions">
+          <button id="analyze-button" class="primary" type="button">
+            Analyze downstream impact
+          </button>
+          <p id="status" class="status" role="status" aria-live="polite">
+            Ready. The compact embedding model downloads on the first analysis.
+          </p>
+        </div>
+
+        <div class="examples" aria-label="Example policy changes">
+          <span>Try an example:</span>
+          <button
+            type="button"
+            class="example"
+            data-prompt="Require vendors to report security incidents within 24 hours."
+          >
+            Vendor incident window
+          </button>
+          <button
+            type="button"
+            class="example"
+            data-prompt="Issue approved customer refunds within 5 business days."
+          >
+            Refund timing
+          </button>
+          <button
+            type="button"
+            class="example"
+            data-prompt="Require annual security training every 6 months."
+          >
+            Training frequency
+          </button>
+        </div>
+      </section>
+
+      <section id="results" class="results" aria-live="polite"></section>
+
+      <footer>
+        <p>
+          Browser-only demo: your change and pasted clauses stay in this tab.
+          The MiniLM model is downloaded from
+          <a
+            href="https://huggingface.co/Xenova/all-MiniLM-L6-v2"
+            target="_blank"
+            rel="noreferrer"
+          >Hugging Face</a>
+          on first use and cached by your browser. This demo does not connect to
+          Neon or save your documents. Do not enter sensitive information.
+        </p>
+        <p>
+          Semantic model:
+          <a
+            href="https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2"
+            target="_blank"
+            rel="noreferrer"
+          >sentence-transformers/all-MiniLM-L6-v2</a>
+          · Apache-2.0
+        </p>
+      </footer>
+    </main>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
