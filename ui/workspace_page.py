@@ -1,4 +1,5 @@
 from html import escape
+import logging
 
 import streamlit as st
 from sqlalchemy.orm import Session
@@ -13,8 +14,12 @@ from database.repository import (
     get_workspace_edges,
 )
 from engines.pdf_processor import compute_file_hash, extract_clauses_from_pdf
+from engines.local_models import LocalModelError
 from engines.nlp_processor import encode_texts, extract_entities_and_rules
 from engines.dependency_graph import build_dependency_edges
+
+
+logger = logging.getLogger(__name__)
 
 
 def _rebuild_graph(db: Session, workspace_id: int, threshold: float):
@@ -57,7 +62,7 @@ def render_workspace_page(db: Session, workspace_id: int):
                 doc_index = len(existing_docs) + 1
 
                 for idx, uf in enumerate(uploaded_files):
-                    file_bytes = uf.read()
+                    file_bytes = uf.getvalue()
                     file_hash = compute_file_hash(file_bytes)
 
                     if document_exists(db, workspace_id, file_hash):
@@ -74,7 +79,12 @@ def render_workspace_page(db: Session, workspace_id: int):
                             continue
 
                         texts = [c["clause_text"] for c in raw_clauses]
-                        embeddings = encode_texts(texts)
+                        try:
+                            embeddings = encode_texts(texts)
+                        except LocalModelError as error:
+                            logger.exception("The server could not load the document embedding model")
+                            st.error(str(error))
+                            break
 
                         for c_obj, emb in zip(raw_clauses, embeddings):
                             c_obj["entities_json"] = extract_entities_and_rules(c_obj["clause_text"])
@@ -91,9 +101,10 @@ def render_workspace_page(db: Session, workspace_id: int):
                         )
                         st.success(f"Indexed **{uf.name}** ({parsed['total_pages']} pages, {len(raw_clauses)} clauses)")
 
-                with st.spinner("Constructing cross-document dependency network..."):
-                    total_c, total_e = _rebuild_graph(db, workspace_id, sim_threshold)
-                    st.success(f"Dependency network updated: **{total_c} clauses** and **{total_e} cross-document links**.")
+                else:
+                    with st.spinner("Constructing cross-document dependency network..."):
+                        total_c, total_e = _rebuild_graph(db, workspace_id, sim_threshold)
+                        st.success(f"Dependency network updated: **{total_c} clauses** and **{total_e} cross-document links**.")
 
     docs = get_workspace_documents(db, workspace_id)
     clauses = get_workspace_clauses(db, workspace_id)

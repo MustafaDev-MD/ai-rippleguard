@@ -150,7 +150,7 @@ class LearnedImpactRun(Base):
 
     id = Column(Integer, primary_key=True)
     workspace_id = Column(Integer, ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True)
-    model_id = Column(Integer, ForeignKey("trained_impact_models.id", ondelete="CASCADE"), nullable=False)
+    model_id = Column(Integer, ForeignKey("trained_impact_models.id", ondelete="CASCADE"), nullable=True)
     change_description = Column(Text, nullable=False)
     department = Column(String(100), nullable=True)
     findings = deferred(Column(JSON, nullable=False))

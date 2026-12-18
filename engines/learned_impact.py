@@ -131,6 +131,7 @@ def predict_impacts(change: str, clauses: list[dict], checkpoint: bytes) -> list
     for clause, distribution in zip(clauses, distributions):
         scores = dict(zip(labels, distribution))
         findings.append({
+            "clause_id": clause.get("id"),
             "clause_ref": clause["clause_ref"],
             "filename": clause["filename"],
             "page_number": clause["page_number"],

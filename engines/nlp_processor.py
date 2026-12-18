@@ -1,12 +1,14 @@
 import os
 import re
+from threading import Lock
 from typing import List, Dict, Any
 import numpy as np
 from sentence_transformers import SentenceTransformer
 from config import EMBEDDING_MODEL
-from engines.local_models import local_model_path
+from engines.local_models import LocalModelError, local_model_path
 
 _model_instance = None
+_model_lock = Lock()
 
 DEPARTMENT_KEYWORDS = [
     "finance", "accounting", "billing", "procurement", "legal", "compliance",
@@ -17,13 +19,19 @@ DEPARTMENT_KEYWORDS = [
 
 def get_embedding_model() -> SentenceTransformer:
     global _model_instance
-    if _model_instance is None:
-        folder = local_model_path(
-            EMBEDDING_MODEL, "EMBEDDING_MODEL", default_namespace="sentence-transformers",
-            cache_dir=os.getenv("SENTENCE_TRANSFORMERS_HOME"),
-        )
-        _model_instance = SentenceTransformer(folder, local_files_only=True)
-    return _model_instance
+    with _model_lock:
+        if _model_instance is None:
+            folder = local_model_path(
+                EMBEDDING_MODEL, "EMBEDDING_MODEL", default_namespace="sentence-transformers",
+                cache_dir=os.getenv("SENTENCE_TRANSFORMERS_HOME"),
+            )
+            try:
+                _model_instance = SentenceTransformer(folder, local_files_only=True)
+            except (OSError, ValueError, RuntimeError) as error:
+                raise LocalModelError(
+                    "The server could not load the embedding model. Ask the app administrator to check the model files."
+                ) from error
+        return _model_instance
 
 
 def encode_texts(texts: List[str]) -> List[List[float]]:

@@ -1,4 +1,6 @@
-from sqlalchemy import create_engine
+from functools import cache
+
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker, declarative_base
 from config import DATABASE_URL
@@ -12,9 +14,15 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
 
+@cache
 def init_db():
     from database import models  # noqa: F401
-    Base.metadata.create_all(bind=engine)
+    with engine.begin() as connection:
+        Base.metadata.create_all(bind=connection)
+        if connection.dialect.name == "postgresql":
+            columns = inspect(connection).get_columns("learned_impact_runs")
+            if any(column["name"] == "model_id" and not column["nullable"] for column in columns):
+                connection.execute(text("ALTER TABLE learned_impact_runs ALTER COLUMN model_id DROP NOT NULL"))
 
 
 def get_db():
