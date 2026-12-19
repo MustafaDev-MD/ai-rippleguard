@@ -1,6 +1,7 @@
 import streamlit as st
 from sqlalchemy.orm import Session
 from database.repository import authenticate_user, create_user
+from ui.session_auth import sign_in
 
 
 def render_auth_page(db: Session, render_theme_popover=None):
@@ -65,45 +66,42 @@ def render_auth_page(db: Session, render_theme_popover=None):
 
         with tab_login:
             with st.form("login_form"):
-                email = st.text_input("Work Email", placeholder="name@organization.com")
-                password = st.text_input("Password", type="password", placeholder="Enter your password")
+                email = st.text_input("Work Email", placeholder="name@organization.com", autocomplete="username")
+                password = st.text_input(
+                    "Password", type="password", placeholder="Enter your password", autocomplete="current-password",
+                )
                 st.markdown("<div style='height: 0.3rem;'></div>", unsafe_allow_html=True)
-                submitted = st.form_submit_button("Continue to Workspace →", use_container_width=True)
+                submitted = st.form_submit_button("Continue to Workspace →", width="stretch")
                 if submitted:
                     if not email or not password:
                         st.error("Please enter both email and password.")
                     else:
                         user = authenticate_user(db, email, password)
                         if user:
-                            st.session_state["user"] = {
-                                "id": user.id,
-                                "full_name": user.full_name,
-                                "email": user.email,
-                            }
+                            sign_in(user)
                             st.rerun()
                         else:
                             st.error("Invalid email or password.")
 
         with tab_register:
             with st.form("register_form"):
-                full_name = st.text_input("Full Name", placeholder="Muhammad Mustafa")
-                reg_email = st.text_input("Work Email", placeholder="name@organization.com")
-                reg_password = st.text_input("Create Password", type="password", placeholder="Minimum 6 characters")
+                full_name = st.text_input("Full Name", placeholder="Muhammad Mustafa", autocomplete="name")
+                reg_email = st.text_input("Work Email", placeholder="name@organization.com", autocomplete="email")
+                reg_password = st.text_input(
+                    "Create Password", type="password", placeholder="Minimum 6 characters", autocomplete="new-password",
+                )
                 st.markdown("<div style='height: 0.3rem;'></div>", unsafe_allow_html=True)
-                reg_submitted = st.form_submit_button("Create Account & Launch →", use_container_width=True)
+                reg_submitted = st.form_submit_button("Create Account & Launch →", width="stretch")
                 if reg_submitted:
                     if not full_name or not reg_email or len(reg_password) < 6:
                         st.error("Please provide your name, valid email, and a password of at least 6 characters.")
                     else:
                         try:
                             user = create_user(db, full_name, reg_email, reg_password)
-                            st.session_state["user"] = {
-                                "id": user.id,
-                                "full_name": user.full_name,
-                                "email": user.email,
-                            }
-                            st.success("Account created successfully.")
-                            st.rerun()
                         except Exception:
                             db.rollback()
                             st.error("An account with this email already exists.")
+                        else:
+                            sign_in(user)
+                            st.session_state["notice"] = "Account created successfully."
+                            st.rerun()

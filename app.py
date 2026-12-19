@@ -1,5 +1,3 @@
-import hmac
-import hashlib
 import logging
 from collections import Counter
 from contextlib import nullcontext
@@ -10,7 +8,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from database.connection import SessionLocal, init_db
-from database.models import User, Workspace
+from database.models import Workspace
 from database.repository import (
     get_user_workspaces,
     create_workspace,
@@ -22,28 +20,11 @@ from ui.workspace_page import render_workspace_page
 from ui.network_page import render_network_page
 from ui.impact_page import render_impact_page
 from ui.history_page import render_history_page
+from ui.session_auth import clear_session, current_user, watch_session
 
-SESSION_SECRET = b"ai-rippleguard-session-secret-key-2026"
 logger = logging.getLogger(__name__)
 
-
-def make_session_token(user_id: int) -> str:
-    sig = hmac.new(SESSION_SECRET, str(user_id).encode(), hashlib.sha256).hexdigest()[:24]
-    return f"{user_id}.{sig}"
-
-
-def verify_session_token(token: str) -> int | None:
-    try:
-        uid_str, sig = token.split(".", 1)
-        expected = hmac.new(SESSION_SECRET, uid_str.encode(), hashlib.sha256).hexdigest()[:24]
-        if hmac.compare_digest(sig, expected):
-            return int(uid_str)
-    except Exception:
-        return None
-    return None
-
-
-has_session = bool(st.session_state.get("user") or st.query_params.get("session"))
+has_session = bool(st.session_state.get("user"))
 
 st.set_page_config(
     page_title="AI RippleGuard | Change Impact Intelligence",
@@ -510,7 +491,7 @@ def inject_theme_css(theme_mode: str, logged_in: bool, compact_sidebar: bool = F
         }}
         .st-key-document_library [class*="st-key-document_row_"] [data-testid="stHorizontalBlock"] {{
             display: grid;
-            grid-template-columns: minmax(0, 1fr) auto;
+            grid-template-columns: minmax(0, 1fr) auto auto;
             align-items: center;
             gap: 0.75rem;
         }}
@@ -518,6 +499,14 @@ def inject_theme_css(theme_mode: str, logged_in: bool, compact_sidebar: bool = F
             width: auto !important;
             min-width: 0;
             overflow-wrap: anywhere;
+        }}
+        @media (max-width: 640px) {{
+            .st-key-document_library [class*="st-key-document_row_"] [data-testid="stHorizontalBlock"] {{
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+            }}
+            .st-key-document_library [class*="st-key-document_row_"] [data-testid="stColumn"]:first-child {{
+                grid-column: 1 / -1;
+            }}
         }}
         .rg-document-name {{ font-weight: 650; }}
         .rg-document-meta {{
@@ -579,6 +568,15 @@ def inject_theme_css(theme_mode: str, logged_in: bool, compact_sidebar: bool = F
         [data-baseweb="base-input"] > div {{
             background-color: var(--rg-widget-bg) !important;
             color: var(--rg-widget-text) !important;
+        }}
+
+        :is(.stTextInput, .stTextArea) :is(input, textarea) {{
+            color-scheme: var(--rg-color-scheme);
+        }}
+        .stTextInput input:is(:autofill, :-webkit-autofill) {{
+            -webkit-text-fill-color: var(--rg-widget-text) !important;
+            caret-color: var(--rg-widget-text);
+            box-shadow: inset 0 0 0 1000px var(--rg-widget-bg) !important;
         }}
         [data-testid="stTextInputRootElement"],
         [data-baseweb="input"] {{
@@ -646,18 +644,25 @@ def inject_theme_css(theme_mode: str, logged_in: bool, compact_sidebar: bool = F
         }}
 
         /* Dropdown Menus (Selectbox Popover) */
+        [data-testid="stSelectboxVirtualDropdown"],
         ul[data-baseweb="menu"],
         div[data-baseweb="popover"] > div {{
             background-color: var(--rg-widget-panel) !important;
             border: 1px solid var(--rg-layout-border) !important;
             color: var(--rg-widget-text) !important;
         }}
+        [data-testid="stSelectboxVirtualDropdown"] [role="option"],
+        [data-testid="stSelectboxVirtualDropdown"] [role="option"] *,
         ul[data-baseweb="menu"] li,
         ul[data-baseweb="menu"] li * {{
             color: var(--rg-widget-text) !important;
         }}
+        [data-testid="stSelectboxVirtualDropdown"] [role="option"] {{
+            background-color: var(--rg-widget-panel) !important;
+        }}
+        [data-testid="stSelectboxVirtualDropdown"] [role="option"]:is(:hover, :focus-visible, [aria-selected="true"]),
         ul[data-baseweb="menu"] li:hover {{
-            background-color: var(--rg-widget-bg) !important;
+            background-color: var(--rg-widget-selected) !important;
         }}
 
         /* File Uploader, Upload Button & Uploaded File Pill Fix */
@@ -679,6 +684,7 @@ def inject_theme_css(theme_mode: str, logged_in: bool, compact_sidebar: bool = F
         [data-testid="stFileUploaderDropzone"] button * {{
             color: var(--rg-widget-text) !important;
         }}
+        [data-testid="stFileChip"],
         [data-testid="stFileUploaderFile"],
         [data-testid="stFileUploaderFile"] > div,
         [data-testid="stFileUploaderFileData"],
@@ -688,6 +694,7 @@ def inject_theme_css(theme_mode: str, logged_in: bool, compact_sidebar: bool = F
             border-radius: 10px !important;
             color: var(--rg-widget-text) !important;
         }}
+        [data-testid="stFileChipName"],
         [data-testid="stFileUploaderFileName"],
         [data-testid="stFileUploaderFileData"] *,
         [data-testid="stFileUploaderFile"] small,
@@ -695,12 +702,15 @@ def inject_theme_css(theme_mode: str, logged_in: bool, compact_sidebar: bool = F
         [data-testid="stFileUploaderFile"] div {{
             color: var(--rg-widget-text) !important;
         }}
+        [data-testid="stFileChipDeleteBtn"],
+        [data-testid="stFileChip"] button,
         [data-testid="stFileUploaderDeleteBtn"] button,
         [data-testid="stFileUploaderFile"] button {{
             background-color: transparent !important;
             color: var(--rg-secondary-text) !important;
             border: none !important;
         }}
+        [data-testid="stFileChipDeleteBtn"] svg,
         [data-testid="stFileUploaderDeleteBtn"] svg,
         [data-testid="stFileUploaderFile"] svg {{
             fill: var(--rg-secondary-text) !important;
@@ -961,6 +971,9 @@ def inject_theme_css(theme_mode: str, logged_in: bool, compact_sidebar: bool = F
 
 @st.dialog("New workspace")
 def render_create_workspace(user_id: int) -> None:
+    user = current_user(activity=True)
+    if user is None or user["id"] != user_id:
+        st.rerun()
     st.caption("Keep related PDFs, dependency links and impact analyses together.")
     with st.form("create_workspace", border=False):
         name = st.text_input("Workspace name", placeholder="e.g., Vendor payments review", max_chars=150)
@@ -993,6 +1006,9 @@ def render_create_workspace(user_id: int) -> None:
 
 @st.dialog("Manage workspace")
 def render_manage_workspace(user_id: int, workspace_id: int, current_name: str, current_description: str) -> None:
+    user = current_user(activity=True)
+    if user is None or user["id"] != user_id:
+        st.rerun()
     with st.form("edit_workspace", border=False):
         name = st.text_input("Workspace name", value=current_name, max_chars=150)
         description = st.text_area("Description (optional)", value=current_description, max_chars=500)
@@ -1097,8 +1113,7 @@ def render_workspace_sidebar(db: Session, user: dict) -> Workspace | None:
         with st.container(key="workspace_preferences"):
             st.caption(user["full_name"])
             if st.button("Sign out", icon=":material/logout:", key="signout_btn", help="Sign out" if compact else None, width="stretch"):
-                st.query_params.clear()
-                st.session_state.clear()
+                clear_session()
                 st.rerun()
 
     if selected_id is not None and st.query_params.get("workspace") != str(selected_id):
@@ -1111,6 +1126,10 @@ def render_workspace_sidebar(db: Session, user: dict) -> Workspace | None:
 
 
 def main():
+    if "session" in st.query_params:
+        del st.query_params["session"]
+    user = current_user(activity=True)
+
     # Restore theme_mode from URL query param on refresh
     if "theme_mode" not in st.session_state:
         url_theme = st.query_params.get("theme", "Dark")
@@ -1123,19 +1142,6 @@ def main():
 
     db = SessionLocal()
     try:
-        # Restore logged-in user across browser refreshes (F5) via signed query param
-        if "user" not in st.session_state and "session" in st.query_params:
-            uid = verify_session_token(st.query_params["session"])
-            if uid:
-                restored_user = db.query(User).filter(User.id == uid).first()
-                if restored_user:
-                    st.session_state["user"] = {
-                        "id": restored_user.id,
-                        "full_name": restored_user.full_name,
-                        "email": restored_user.email,
-                    }
-
-        user = st.session_state.get("user")
         inject_theme_css(st.session_state["theme_mode"], bool(user), st.session_state.get("sidebar_compact", False))
         if notice := st.session_state.pop("notice", None):
             st.toast(notice)
@@ -1144,10 +1150,7 @@ def main():
             render_auth_page(db, render_theme_picker)
             return
 
-        # Keep signed session token, active tab & theme synced in URL across F5 refreshes
-        expected_token = make_session_token(user["id"])
-        if st.query_params.get("session") != expected_token:
-            st.query_params["session"] = expected_token
+        watch_session()
         if st.query_params.get("tab") != st.session_state["active_nav"]:
             st.query_params["tab"] = st.session_state["active_nav"]
         if st.query_params.get("theme") != st.session_state["theme_mode"]:

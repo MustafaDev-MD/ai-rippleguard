@@ -8,14 +8,15 @@ from sqlalchemy.orm import Session
 
 from config import GENERATION_MODEL
 from database.impact_learning import latest_model, load_outcomes, load_run, store_model, store_outcomes
-from database.models import LearnedImpactRun
+from database.models import LearnedImpactRun, TrainedImpactModel
 from database.repository import get_workspace_clauses, get_workspace_edges
 from engines.generative_report import generate_impact_narrative, generate_pretrained_assessment
 from engines.local_models import LocalModelError
-from engines.learned_impact import predict_impacts, train_impact_model
+from engines.learned_impact import predict_impacts, split_by_event, train_impact_model
 from engines.outcome_data import (
     IMPACT_LABELS, OUTCOME_COLUMNS, Outcome, outcome_fingerprint, read_outcome_csv,
 )
+from ui.workspace_page import open_documents
 
 
 logger = logging.getLogger(__name__)
@@ -24,24 +25,25 @@ logger = logging.getLogger(__name__)
 def render_impact_page(db: Session, workspace_id: int) -> None:
     st.header("Policy change prediction")
     view_key = f"impact_view_{workspace_id}"
-    if st.session_state.get(view_key) is None:
+    if st.session_state.get(view_key) not in {"Predict", "Observed outcomes"}:
         st.session_state[view_key] = "Predict"
     view = st.segmented_control(
-        "Impact analysis view", ["Predict", "Training data"], required=True,
+        "Impact analysis view", ["Predict", "Observed outcomes"], required=True,
         key=view_key, label_visibility="collapsed",
     )
-    if view == "Training data":
-        _render_training(db, workspace_id)
+    if view == "Observed outcomes":
+        _render_outcomes(db, workspace_id)
     else:
         _render_prediction(db, workspace_id)
 
 
-def _render_training(db: Session, workspace_id: int) -> None:
+def _render_outcomes(db: Session, workspace_id: int) -> None:
     st.caption(
-        "Training is optional. Record reviewed outcomes to build a model for this workspace. "
+        "The workspace model updates automatically as you save verified outcomes. "
         "Use the proposed wording and clause text from before the rollout. "
         "Include examples of clauses that were checked and had no impact."
     )
+    saved = False
     with st.expander("Record a verified outcome"):
         with st.form(f"observed_outcome_{workspace_id}", clear_on_submit=False):
             event = st.text_input("Historical change ID", max_chars=120, help="Reuse this ID for clauses from the same change.")
@@ -59,6 +61,7 @@ def _render_training(db: Session, workspace_id: int) -> None:
                     "outcome_notes": notes,
                 })
                 store_outcomes(db, workspace_id, [outcome])
+                saved = True
                 st.success("Observed outcome saved.")
             except ValueError as error:
                 st.error(str(error))
@@ -78,6 +81,7 @@ def _render_training(db: Session, workspace_id: int) -> None:
                     raise ValueError("Choose a CSV file first.")
                 batch = read_outcome_csv(upload.getvalue())
                 store_outcomes(db, workspace_id, batch)
+                saved = True
                 st.success(f"Saved {len(batch)} observed outcomes.")
             except ValueError as error:
                 st.error(str(error))
@@ -96,24 +100,44 @@ def _render_training(db: Session, workspace_id: int) -> None:
         for row in outcomes[:20]
     ]), hide_index=True)
 
-    dataset_version = outcome_fingerprint(outcomes)
-    if st.button("Train impact model", type="primary", key=f"impact_train_{workspace_id}"):
-        try:
-            db.rollback()
-            with st.spinner("Training on older changes and evaluating on newer changes…"):
-                checkpoint, metrics = train_impact_model(outcomes)
-                store_model(db, workspace_id, dataset_version, checkpoint, metrics)
-            st.success("Trained model saved to this workspace.")
-        except ValueError as error:
-            st.error(str(error))
-        except (OSError, RuntimeError, SQLAlchemyError):
-            logger.exception("Could not train the workspace impact model")
-            st.error("Training could not finish. Check the server log and try again.")
-    model = latest_model(db, workspace_id)
+    if saved:
+        model, status = _update_workspace_model(db, workspace_id, outcomes)
+    else:
+        model, status = latest_model(db, workspace_id), None
+    if status:
+        st.caption(status)
     if model is not None:
-        if model.dataset_fingerprint != dataset_version:
-            st.warning("Outcomes have changed since the current model was trained.")
+        if model.dataset_fingerprint != outcome_fingerprint(outcomes):
+            st.caption("Showing the previous evaluation. The model refreshes automatically when eligible outcomes are available.")
         _render_evaluation(model.metrics)
+
+
+def _update_workspace_model(
+    db: Session, workspace_id: int, outcomes: list[Outcome],
+) -> tuple[TrainedImpactModel | None, str | None]:
+    if not outcomes:
+        return None, None
+    fingerprint = outcome_fingerprint(outcomes)
+    model = latest_model(db, workspace_id)
+    if model is not None and model.dataset_fingerprint == fingerprint:
+        return model, None
+
+    try:
+        split_by_event(outcomes)
+    except ValueError as error:
+        return None, str(error)
+
+    db.rollback()
+    try:
+        with st.spinner("Updating the workspace model from verified outcomes…"):
+            checkpoint, metrics = train_impact_model(outcomes)
+            store_model(db, workspace_id, fingerprint, checkpoint, metrics)
+        st.toast("Workspace model updated automatically.", icon=":material/check_circle:")
+        return latest_model(db, workspace_id), None
+    except (OSError, ValueError, RuntimeError, SQLAlchemyError):
+        db.rollback()
+        logger.exception("Could not automatically update the workspace model")
+        return None, "Automatic training could not finish. The next prediction will retry with the latest outcomes."
 
 
 def _render_evaluation(metrics: dict) -> None:
@@ -133,7 +157,6 @@ def _render_evaluation(metrics: dict) -> None:
 
 def _render_prediction(db: Session, workspace_id: int) -> None:
     clauses = get_workspace_clauses(db, workspace_id)
-    model = latest_model(db, workspace_id) if clauses else None
     departments = ["All departments"] + sorted({clause["department"] or "General" for clause in clauses})
     run_key = f"learned_impact_run_{workspace_id}"
     new_run = False
@@ -146,29 +169,33 @@ def _render_prediction(db: Session, workspace_id: int) -> None:
         department = "All departments"
         if clauses:
             department = st.selectbox("Department", departments, key=f"impact_department_{workspace_id}")
-        use_trained = model is not None and st.toggle(
-            "Use trained workspace model", key=f"impact_use_trained_{workspace_id}",
-        )
-        if use_trained:
-            st.caption(f"Workspace model #{model.id} · Learned classes: {', '.join(model.metrics['trained_labels'])}")
-            if model.metrics["macro_f1"] <= model.metrics["baseline_macro_f1"]:
-                st.warning("On the held-out outcomes, this model scored at or below the majority class baseline.")
-        elif clauses:
-            st.caption("Pretrained local AI can use indexed policy clauses as evidence.")
+            st.button(
+                "View indexed policies", icon=":material/folder_open:",
+                on_click=open_documents, args=(workspace_id,), kwargs={"library": True},
+            )
         else:
-            st.caption("Pretrained local AI can assess the proposed change. Add policy PDFs for workspace-specific evidence.")
+            st.info("Index a policy PDF with selectable text before running a prediction.")
+            st.button("Open Documents", icon=":material/upload_file:", on_click=open_documents, args=(workspace_id,))
         run_prediction = st.button(
-            "Predict impact", type="primary", key=f"predict_impact_{workspace_id}",
+            "Predict impact", type="primary", key=f"predict_impact_{workspace_id}", disabled=not clauses,
         )
-    if run_prediction:
+    if run_prediction and clauses:
         if not change.strip():
             st.error("Enter a proposed change.")
             return
         selected = clauses if department == "All departments" else [
             clause for clause in clauses if (clause["department"] or "General") == department
         ]
+        if not selected:
+            st.warning("Index a policy for this department before running a prediction.")
+            return
         try:
-            model_id, checkpoint = (model.id, model.checkpoint) if use_trained else (None, None)
+            model, status = _update_workspace_model(db, workspace_id, load_outcomes(db, workspace_id))
+            if status:
+                st.caption(f"{status} Using indexed policy evidence for this run.")
+            if model is not None and model.metrics["macro_f1"] <= model.metrics["baseline_macro_f1"]:
+                st.warning("On held-out outcomes, this workspace model scored at or below the majority-class baseline.")
+            model_id, checkpoint = (model.id, model.checkpoint) if model is not None else (None, None)
             db.rollback()
             change = change.strip()
             with st.spinner("Predicting impact on the app server. First use may download model files."):
@@ -177,17 +204,22 @@ def _render_prediction(db: Session, workspace_id: int) -> None:
                     department=department, findings=[],
                 )
                 if checkpoint is not None:
-                    entry.findings = predict_impacts(change, selected, checkpoint)
-                else:
+                    try:
+                        entry.findings = predict_impacts(change, selected, checkpoint)
+                    except ValueError:
+                        logger.exception("Could not use the saved workspace checkpoint")
+                        entry.model_id = None
+                        st.warning("The saved model is unavailable. Using indexed policy evidence for this run.")
+                if entry.model_id is None:
                     scope = department if department != "All departments" else None
                     entry.narrative, entry.narrative_sources = generate_pretrained_assessment(change, selected, scope)
                     entry.generation_model = GENERATION_MODEL
+                new_run = entry.model_id is not None
                 db.add(entry)
                 db.flush()
                 run_id = entry.id
                 db.commit()
             st.session_state[run_key] = run_id
-            new_run = checkpoint is not None
             if not new_run:
                 st.toast("Impact assessment saved.", icon=":material/check_circle:")
         except LocalModelError as error:

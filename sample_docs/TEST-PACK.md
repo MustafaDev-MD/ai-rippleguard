@@ -2,10 +2,10 @@
 
 Use a new demo workspace to try document indexing, model training, and impact prediction. The PDFs and the 288 historical-outcome rows are fictional test data.
 
-1. Open **Documents** and index each of the three 24-page PDFs under its matching department tag. The same upload tag applies to every file in a batch.
+1. Open **Documents → Upload PDFs** and index each of the three 24-page PDFs under its matching department tag. Open **Indexed policies** to review each policy's clauses.
 2. Open **Dependency graph** and inspect sections on vendor payment deadlines, high-value invoice approvals, or audit evidence retention.
-3. Open **Impact analysis → Training data**. Import `fictional-impact-outcomes.csv` and click **Train impact model**.
-4. Switch to **Predict**, enable **Use trained workspace model**, select **All departments**, and submit one of the changes below. Open a source clause to compare the predicted impact with the underlying policy.
+3. Optionally import `fictional-impact-outcomes.csv` in **Impact analysis → Observed outcomes**. The workspace model trains automatically when enough outcomes are available.
+4. Switch to **Predict**, select **All departments**, and submit one of the changes below. Open a source clause to compare the predicted impact with the underlying policy.
 5. Review the generated department assessment. Check possible benefits, risks, affected roles, and their source clauses. Confirm the saved run appears in **History**.
 
 | Proposed change | Source clauses to inspect |

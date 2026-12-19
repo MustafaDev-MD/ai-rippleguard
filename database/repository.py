@@ -1,5 +1,6 @@
 from typing import List, Dict, Any, Optional
 import bcrypt
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from database.models import (
     User, Workspace, Document, Clause, DependencyEdge, ImpactReport, ImpactFinding
@@ -59,6 +60,10 @@ def delete_workspace(db: Session, user_id: int, workspace_id: int) -> bool:
     return removed == 1
 
 
+def lock_workspace(db: Session, workspace_id: int) -> None:
+    db.query(Workspace.id).filter_by(id=workspace_id).with_for_update().one()
+
+
 def document_exists(db: Session, workspace_id: int, file_hash: str) -> bool:
     return (
         db.query(Document)
@@ -76,6 +81,8 @@ def save_document_with_clauses(
     total_pages: int,
     file_hash: str,
     clauses_data: List[Dict[str, Any]],
+    *,
+    commit: bool = True,
 ) -> Document:
     doc = Document(
         workspace_id=workspace_id,
@@ -99,8 +106,9 @@ def save_document_with_clauses(
         )
         db.add(clause)
 
-    db.commit()
-    db.refresh(doc)
+    if commit:
+        db.commit()
+        db.refresh(doc)
     return doc
 
 
@@ -113,21 +121,36 @@ def get_workspace_documents(db: Session, workspace_id: int) -> List[Document]:
     )
 
 
-def delete_document(db: Session, document_id: int) -> None:
-    doc = db.query(Document).filter(Document.id == document_id).first()
+def get_workspace_index_counts(db: Session, workspace_id: int) -> tuple[dict[int, int], int]:
+    counts = (
+        db.query(Clause.document_id, func.count(Clause.id))
+        .join(Document, Clause.document_id == Document.id)
+        .filter(Document.workspace_id == workspace_id)
+        .group_by(Clause.document_id)
+        .all()
+    )
+    links = db.query(func.count(DependencyEdge.id)).filter(DependencyEdge.workspace_id == workspace_id).scalar()
+    return dict(counts), links
+
+
+def delete_document(db: Session, document_id: int, workspace_id: int, *, commit: bool = True) -> bool:
+    doc = db.query(Document).filter_by(id=document_id, workspace_id=workspace_id).first()
     if doc:
         db.delete(doc)
-        db.commit()
+        if commit:
+            db.commit()
+    return doc is not None
 
 
-def get_workspace_clauses(db: Session, workspace_id: int) -> List[Dict[str, Any]]:
-    rows = (
+def get_workspace_clauses(db: Session, workspace_id: int, *, document_id: int | None = None) -> List[Dict[str, Any]]:
+    query = (
         db.query(Clause, Document)
         .join(Document, Clause.document_id == Document.id)
         .filter(Document.workspace_id == workspace_id)
-        .order_by(Clause.id.asc())
-        .all()
     )
+    if document_id is not None:
+        query = query.filter(Clause.document_id == document_id)
+    rows = query.order_by(Clause.id.asc()).all()
     result = []
     for clause, doc in rows:
         result.append({
@@ -146,7 +169,7 @@ def get_workspace_clauses(db: Session, workspace_id: int) -> List[Dict[str, Any]
 
 
 def replace_workspace_edges(
-    db: Session, workspace_id: int, edges_data: List[Dict[str, Any]]
+    db: Session, workspace_id: int, edges_data: List[Dict[str, Any]], *, commit: bool = True,
 ) -> None:
     db.query(DependencyEdge).filter(DependencyEdge.workspace_id == workspace_id).delete()
     for e in edges_data:
@@ -160,7 +183,8 @@ def replace_workspace_edges(
             shared_entities=e.get("shared_entities", []),
         )
         db.add(edge)
-    db.commit()
+    if commit:
+        db.commit()
 
 
 def get_workspace_edges(db: Session, workspace_id: int) -> List[Dict[str, Any]]:

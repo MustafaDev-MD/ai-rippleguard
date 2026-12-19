@@ -3,7 +3,8 @@ from dataclasses import asdict
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from database.models import LearnedImpactRun, ObservedImpactOutcome, TrainedImpactModel, Workspace
+from database.models import LearnedImpactRun, ObservedImpactOutcome, TrainedImpactModel
+from database.repository import lock_workspace
 from engines.outcome_data import OUTCOME_COLUMNS, Outcome, outcome_fingerprint, validate_outcomes
 
 
@@ -17,14 +18,10 @@ def load_outcomes(db: Session, workspace_id: int) -> list[Outcome]:
     return [Outcome(**{name: getattr(row, name) for name in OUTCOME_COLUMNS}) for row in rows]
 
 
-def _lock_workspace(db: Session, workspace_id: int) -> None:
-    db.query(Workspace.id).filter_by(id=workspace_id).with_for_update().one()
-
-
 def store_outcomes(db: Session, workspace_id: int, outcomes: list[Outcome]) -> None:
     validate_outcomes(outcomes)
     try:
-        _lock_workspace(db, workspace_id)
+        lock_workspace(db, workspace_id)
         merged = {(row.event_id, row.clause_key): row for row in load_outcomes(db, workspace_id)}
         merged.update({(row.event_id, row.clause_key): row for row in outcomes})
         validate_outcomes(list(merged.values()))
@@ -43,13 +40,15 @@ def store_outcomes(db: Session, workspace_id: int, outcomes: list[Outcome]) -> N
 
 def store_model(db: Session, workspace_id: int, fingerprint: str, checkpoint: bytes, metrics: dict) -> None:
     try:
-        _lock_workspace(db, workspace_id)
+        lock_workspace(db, workspace_id)
         if outcome_fingerprint(load_outcomes(db, workspace_id)) != fingerprint:
-            raise ValueError("Outcomes changed during training. Train again with the current data.")
-        db.add(TrainedImpactModel(
-            workspace_id=workspace_id, dataset_fingerprint=fingerprint,
-            checkpoint=checkpoint, metrics=metrics,
-        ))
+            raise ValueError("Outcomes changed during training. Automatic training will use the latest data on the next prediction.")
+        current = latest_model(db, workspace_id)
+        if current is None or current.dataset_fingerprint != fingerprint:
+            db.add(TrainedImpactModel(
+                workspace_id=workspace_id, dataset_fingerprint=fingerprint,
+                checkpoint=checkpoint, metrics=metrics,
+            ))
         db.commit()
     except Exception:
         db.rollback()
