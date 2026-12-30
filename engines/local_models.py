@@ -5,8 +5,11 @@ from huggingface_hub import try_to_load_from_cache
 from huggingface_hub.errors import HFValidationError, HfHubHTTPError, OfflineModeIsEnabled
 
 
-# These revisions match the pretrained models used when the app indexed documents
-# locally. Download only the files needed for server-side inference.
+# Download only the files needed for server-side inference.
+_QWEN_FILES = (
+    "config.json", "model.safetensors", "generation_config.json",
+    "tokenizer.json", "tokenizer_config.json", "merges.txt", "vocab.json",
+)
 _DEFAULT_SNAPSHOTS = {
     "sentence-transformers/all-MiniLM-L6-v2": (
         "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
@@ -17,11 +20,10 @@ _DEFAULT_SNAPSHOTS = {
         ),
     ),
     "Qwen/Qwen2.5-0.5B-Instruct": (
-        "7ae557604adf67be50417f59c2c2f167def9a775",
-        (
-            "config.json", "model.safetensors", "generation_config.json",
-            "tokenizer.json", "tokenizer_config.json", "merges.txt", "vocab.json",
-        ),
+        "7ae557604adf67be50417f59c2c2f167def9a775", _QWEN_FILES,
+    ),
+    "Qwen/Qwen2.5-1.5B-Instruct": (
+        "989aa7980e4cf806f80c7fef2b1adb7bc71aa306", _QWEN_FILES,
     ),
 }
 

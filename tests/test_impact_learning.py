@@ -3,28 +3,14 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from engines import generative_report
-from engines.generative_report import generate_impact_narrative
 from engines.learned_impact import split_by_event
 from engines.outcome_data import Outcome, read_outcome_csv
 
 
 class ImpactLearningTests(TestCase):
-    def test_pretrained_prediction_needs_no_documents_or_outcomes(self):
-        with (
-            patch.object(generative_report, "encode_texts", side_effect=AssertionError("No clauses to embed")),
-            patch.object(generative_report, "_generate_text", create=True, return_value=[
-                "Finance | Accounts payable | Medium | More reconciliation time. | Later settlement. | Check payment terms. | None\n"
-                "Procurement | Vendors | High | More time to resolve disputes. | Less predictable cash flow. | Notify vendors. | C9"
-            ]),
-        ):
-            narrative, sources = generative_report.generate_pretrained_assessment("Extend payment time", [])
-        self.assertEqual(sources["basis"], "pretrained")
-        self.assertEqual(sources["clauses"], [])
-        self.assertEqual(len(sources["department_impacts"]), 1)
-        effect = sources["department_impacts"][0]["effects"][0]
-        self.assertIsNone(effect["source"])
-        self.assertEqual(effect["severity"], "Medium")
-        self.assertIn("Later settlement.", narrative)
+    def test_prediction_requires_indexed_clauses(self):
+        with self.assertRaisesRegex(ValueError, "Index policy clauses"):
+            generative_report.generate_grounded_assessment("Extend payment time", [])
 
     def test_temporal_holdout_keeps_events_together_and_excludes_repeated_changes(self):
         older = date(2024, 1, 1)
@@ -54,33 +40,60 @@ class ImpactLearningTests(TestCase):
         self.assertEqual(records[0].clause_text, "Clause one, section A")
         self.assertEqual(records[0].outcome_notes, "Checked\nwith HR")
 
-    def test_assessment_keeps_department_scope_and_checks_role_citations(self):
-        findings = [
+    def test_assessment_binds_departments_roles_and_citations_to_selected_clauses(self):
+        change = "Extend retention from 90 days to 365 days."
+        clauses = [
             {
-                "clause_id": i, "department": department, "prediction": prediction, "clause_text": clause,
+                "id": i, "department": department, "clause_text": clause,
                 "clause_ref": f"REF-{i}", "filename": f"{department}.pdf", "page_number": i,
             }
-            for i, department, prediction, clause in [
-                (1, "Finance", "High", "Accounts payable staff approve vendor payments."),
-                (2, "Procurement", "No impact", "Procurement officers confirm terms with suppliers."),
-                (3, "HR", "No impact", "HR analysts manage staff records."),
+            for i, department, clause in [
+                (1, "Finance", "Accounts payable staff retain invoices for 90 days."),
+                (2, "Procurement", "Procurement officers retain vendor files for 90 days."),
+                (3, "HR", "HR analysts manage staff leave."),
             ]
         ]
-        edges = [{"source_clause_id": 1, "target_clause_id": 2, "edge_weight": 0.85}]
-        with patch("engines.generative_report._generate_department_rows") as generate:
+        with (
+            patch.object(generative_report, "encode_texts", return_value=[[1, 0], [1, 0], [1, 0], [0, 1]]),
+            patch.object(generative_report, "_generate_impacts") as generate,
+        ):
             generate.return_value = [
-                "C9 | Accounts payable staff | Unverified benefit. | Unverified risk. | Review.\n"
-                "C1 | Cashiers | Unsupported role. | Unsupported role. | Review.\n"
-                "C1 | Accounts payable staff | More time to reconcile. | Slower settlement. | Check invoice aging.",
-                "C2 | TEAM | More time to settle disputes. | Suppliers may object. | Confirm terms.",
+                "Benefit: Access older invoices.\nRisk: Store more records.\nAction: Check archive capacity.\n"
+                "Severity: Medium\nRole: Accounts payable staff",
+                "Benefit: Access older vendor records.\nRisk: Add 999 GB of storage.\n"
+                "Role: HR analysts\nCitation: C9",
             ]
-            narrative, sources = generate_impact_narrative("Extend payment time", findings, [], edges)
+            narrative, sources = generative_report.generate_grounded_assessment(change, clauses)
 
         finance, hr, procurement = sources["department_impacts"]
-        self.assertEqual(finance["department"], "Finance")
-        self.assertEqual([effect["role"] for effect in finance["effects"]], ["Accounts payable staff"])
+        self.assertEqual(finance["effects"][0]["role"], "Accounts payable staff")
         self.assertEqual(hr["status"], "no_signal")
-        self.assertEqual(procurement["links"], [["C2", "C1"]])
         self.assertEqual(procurement["effects"][0]["role"], "Procurement team")
-        self.assertEqual(procurement["effects"][0]["negative"], "Suppliers may object.")
-        self.assertIn("Check invoice aging.", narrative)
+        self.assertEqual(procurement["effects"][0]["source"], "C2")
+        self.assertIsNone(procurement["effects"][0]["negative"])
+        self.assertNotIn("999 GB", narrative)
+        self.assertNotIn("C9", narrative)
+        source = sources["clauses"][0]
+        self.assertEqual((source["file"], source["reference"], source["page"]), ("Finance.pdf", "REF-1", 1))
+        self.assertEqual(source["comparison"], {"before": "90 days", "after": "365 days", "direction": "higher"})
+
+    def test_unrelated_policy_produces_no_generated_estimate(self):
+        with (
+            patch.object(generative_report, "encode_texts", return_value=[[1, 0], [0, 1]]),
+            patch.object(generative_report, "_generate_impacts") as generate,
+        ):
+            _, sources = generative_report.generate_grounded_assessment("Add parental leave.", [{
+                "department": "Finance", "clause_text": "Invoice records are archived for 90 days.",
+            }])
+        generate.assert_not_called()
+        self.assertFalse(sources["clauses"])
+        self.assertEqual(sources["department_impacts"][0]["status"], "no_signal")
+
+    def test_compares_lower_threshold_and_ignores_a_different_old_value(self):
+        change = "Require independent double approval starting at $2,500 instead of $5,000."
+        self.assertEqual(generative_report._explicit_comparison(
+            change, "Invoices of $5,000 or more require a second approver.",
+        ), {"before": "$5,000", "after": "$2,500", "direction": "lower"})
+        self.assertIsNone(generative_report._explicit_comparison(
+            change, "Invoices of $4,000 or more require a second approver.",
+        ))

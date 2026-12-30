@@ -9,8 +9,8 @@ from sqlalchemy.orm import Session
 from config import GENERATION_MODEL
 from database.impact_learning import latest_model, load_outcomes, load_run, store_model, store_outcomes
 from database.models import LearnedImpactRun, TrainedImpactModel
-from database.repository import get_workspace_clauses, get_workspace_edges
-from engines.generative_report import generate_impact_narrative, generate_pretrained_assessment
+from database.repository import get_workspace_clauses
+from engines.generative_report import GROUNDED_BASIS, generate_grounded_assessment
 from engines.local_models import LocalModelError
 from engines.learned_impact import predict_impacts, split_by_event, train_impact_model
 from engines.outcome_data import (
@@ -159,7 +159,6 @@ def _render_prediction(db: Session, workspace_id: int) -> None:
     clauses = get_workspace_clauses(db, workspace_id)
     departments = ["All departments"] + sorted({clause["department"] or "General" for clause in clauses})
     run_key = f"learned_impact_run_{workspace_id}"
-    new_run = False
     with st.container(key="impact_prediction"):
         change = st.text_area(
             "Proposed policy change", max_chars=4000,
@@ -168,7 +167,10 @@ def _render_prediction(db: Session, workspace_id: int) -> None:
         )
         department = "All departments"
         if clauses:
-            department = st.selectbox("Department", departments, key=f"impact_department_{workspace_id}")
+            department_key = f"impact_department_{workspace_id}"
+            if st.session_state.get(department_key) not in departments:
+                st.session_state[department_key] = "All departments"
+            department = st.selectbox("Department", departments, key=department_key)
             st.button(
                 "View indexed policies", icon=":material/folder_open:",
                 on_click=open_documents, args=(workspace_id,), kwargs={"library": True},
@@ -190,38 +192,38 @@ def _render_prediction(db: Session, workspace_id: int) -> None:
             st.warning("Index a policy for this department before running a prediction.")
             return
         try:
-            model, status = _update_workspace_model(db, workspace_id, load_outcomes(db, workspace_id))
-            if status:
-                st.caption(f"{status} Using indexed policy evidence for this run.")
-            if model is not None and model.metrics["macro_f1"] <= model.metrics["baseline_macro_f1"]:
-                st.warning("On held-out outcomes, this workspace model scored at or below the majority-class baseline.")
-            model_id, checkpoint = (model.id, model.checkpoint) if model is not None else (None, None)
             db.rollback()
             change = change.strip()
-            with st.spinner("Predicting impact on the app server. First use may download model files."):
-                entry = LearnedImpactRun(
-                    workspace_id=workspace_id, model_id=model_id, change_description=change,
-                    department=department, findings=[],
-                )
+            with st.spinner("Matching indexed clauses and estimating department impacts locally…", show_time=True):
+                narrative, sources = generate_grounded_assessment(change, selected)
+                source_ids = {item["clause_id"] for item in sources["clauses"] if item["cited"]}
+                matched = [clause for clause in selected if clause["id"] in source_ids]
+                model_id, checkpoint, findings = None, None, []
+                if matched:
+                    model, _ = _update_workspace_model(db, workspace_id, load_outcomes(db, workspace_id))
+                    if model is not None:
+                        if model.metrics["macro_f1"] <= model.metrics["baseline_macro_f1"]:
+                            st.warning("The workspace model scored at or below its baseline on held-out outcomes.")
+                        model_id, checkpoint = model.id, model.checkpoint
+                        db.rollback()
                 if checkpoint is not None:
                     try:
-                        entry.findings = predict_impacts(change, selected, checkpoint)
+                        findings = predict_impacts(change, matched, checkpoint)
                     except ValueError:
                         logger.exception("Could not use the saved workspace checkpoint")
-                        entry.model_id = None
-                        st.warning("The saved model is unavailable. Using indexed policy evidence for this run.")
-                if entry.model_id is None:
-                    scope = department if department != "All departments" else None
-                    entry.narrative, entry.narrative_sources = generate_pretrained_assessment(change, selected, scope)
-                    entry.generation_model = GENERATION_MODEL
-                new_run = entry.model_id is not None
+                        model_id = None
+                        st.warning("Workspace model scores are unavailable for this run.")
+                entry = LearnedImpactRun(
+                    workspace_id=workspace_id, model_id=model_id, change_description=change,
+                    department=department, findings=findings, narrative=narrative,
+                    narrative_sources=sources, generation_model=GENERATION_MODEL,
+                )
                 db.add(entry)
                 db.flush()
                 run_id = entry.id
                 db.commit()
             st.session_state[run_key] = run_id
-            if not new_run:
-                st.toast("Impact assessment saved.", icon=":material/check_circle:")
+            st.toast("Impact assessment saved.", icon=":material/check_circle:")
         except LocalModelError as error:
             db.rollback()
             logger.exception("Could not load a local prediction model")
@@ -238,7 +240,7 @@ def _render_prediction(db: Session, workspace_id: int) -> None:
             return
     run_id = st.session_state.get(run_key)
     if run_id is not None and (run := load_run(db, workspace_id, run_id)) is not None:
-        _render_result(db, workspace_id, run, new_run=new_run)
+        _render_result(workspace_id, run)
 
 
 def prediction_rows(findings: list[dict]) -> pd.DataFrame:
@@ -263,50 +265,20 @@ def render_department_overview(findings: list[dict]) -> None:
     st.dataframe(pd.DataFrame(sorted(rows.values(), key=lambda row: row["Department"])), hide_index=True)
 
 
-def _save_assessment(db: Session, workspace_id: int, run: LearnedImpactRun) -> None:
-    run_id, change, findings = run.id, run.change_description, run.findings
-    try:
-        outcomes = load_outcomes(db, workspace_id)
-        edges = get_workspace_edges(db, workspace_id)
-        db.rollback()
-        with st.spinner("Finding possible benefits and risks by department with the local model…"):
-            narrative, sources = generate_impact_narrative(change, findings, outcomes, edges)
-            entry = load_run(db, workspace_id, run_id)
-            if entry is None:
-                raise ValueError("This prediction is no longer available.")
-            entry.narrative, entry.narrative_sources, entry.generation_model = narrative, sources, GENERATION_MODEL
-            db.commit()
-        st.toast("Impact assessment saved.", icon=":material/check_circle:")
-    except ValueError as error:
-        db.rollback()
-        st.warning(f"Clause predictions saved. {error}")
-    except (OSError, RuntimeError, SQLAlchemyError):
-        db.rollback()
-        logger.exception("Could not generate policy assessment report")
-        st.warning("Clause predictions saved. The local assessment could not be generated.")
-
-
-def _render_result(db: Session, workspace_id: int, run: LearnedImpactRun, *, new_run: bool) -> None:
-    if run.model_id is None:
-        st.subheader("Pretrained impact assessment")
-        st.caption(run.department or "All departments")
-        st.text(run.change_description)
-        render_narrative(run)
-        return
-    st.subheader(f"Prediction from model #{run.model_id}")
+def _render_result(workspace_id: int, run: LearnedImpactRun) -> None:
+    st.subheader("Policy impact assessment")
     st.caption(run.department or "All departments")
     st.text(run.change_description)
-    render_department_overview(run.findings)
-    if new_run:
-        _save_assessment(db, workspace_id, run)
     if run.narrative:
         render_narrative(run)
-    if "department_impacts" not in (run.narrative_sources or {}):
-        if st.button("Generate detailed impacts", key=f"impact_generate_{workspace_id}_{run.id}"):
-            _save_assessment(db, workspace_id, run)
-            if run.narrative_sources and "department_impacts" in run.narrative_sources:
-                st.rerun()
-    st.subheader("Clause predictions")
+    if not run.findings:
+        return
+    with st.expander(f"Workspace model #{run.model_id} scores"):
+        _render_clause_scores(workspace_id, run)
+
+
+def _render_clause_scores(workspace_id: int, run: LearnedImpactRun) -> None:
+    render_department_overview(run.findings)
     st.caption("The predicted class has the highest individual model score. Impact score combines Low, Medium and High scores. Probability calibration has not been measured.")
     rows = prediction_rows(run.findings)
     st.dataframe(rows, hide_index=True)
@@ -324,14 +296,21 @@ def _render_result(db: Session, workspace_id: int, run: LearnedImpactRun, *, new
 
 def render_narrative(run: LearnedImpactRun) -> None:
     sources = run.narrative_sources or {}
+    grounded = sources.get("basis") == GROUNDED_BASIS
+    clauses = sources.get("clauses", [])
+    by_reference = {item["source"]: item for item in clauses}
     if "department_impacts" in sources:
         st.subheader("Possible benefits, risks and affected roles")
-        if sources.get("basis") == "pretrained":
-            st.caption("Pretrained AI estimates. Entries without a source are general estimates. Severity is estimated by the model.")
+        if grounded:
+            st.caption("Local AI estimates based on the cited indexed clauses. Review the effects before rollout.")
+            if not clauses:
+                st.info("No indexed clause supports this proposal. Add a relevant policy or clarify the rule being changed.")
         else:
-            st.caption("Local AI estimates based on indexed clauses. Review the supporting evidence before rollout.")
+            st.warning("This saved report came from the previous assessment engine. Run the change again for a source-linked assessment.")
         assessed = next((i for i, item in enumerate(sources["department_impacts"]) if item["effects"]), None)
         for i, item in enumerate(sources["department_impacts"]):
+            if grounded and item["status"] == "no_signal":
+                continue
             with st.expander(item["department"], expanded=i == assessed):
                 if item["status"] == "no_signal":
                     st.caption("No impact signal in the indexed clauses.")
@@ -339,19 +318,27 @@ def render_narrative(run: LearnedImpactRun) -> None:
                     st.caption("The local model did not return a usable, source-linked effect. Review the evidence below.")
                 for effect in item["effects"]:
                     with st.container(border=True):
+                        clause = by_reference.get(effect["source"])
                         source = f" · [{effect['source']}]" if effect["source"] else ""
                         st.text(f"{effect['role']}{source}")
                         if effect.get("severity"):
                             st.caption(f"Estimated severity · {effect['severity']}")
+                        if grounded and clause:
+                            st.caption(f"{clause['file']} · {clause['reference']} · page {clause['page']}")
+                            st.markdown("**Current indexed rule**")
+                            st.text(clause["rule_excerpt"], width="stretch")
+                            if comparison := clause.get("comparison"):
+                                st.caption(f"Current {comparison['before']} → proposed {comparison['after']}")
                         positive, negative = st.columns(2)
                         with positive:
                             st.markdown("**Possible benefit**")
-                            st.text(effect["positive"])
+                            st.text(effect["positive"] or "Insufficient evidence.")
                         with negative:
                             st.markdown("**Possible risk**")
-                            st.text(effect["negative"])
-                        st.markdown("**Before rollout**")
-                        st.text(effect["action"])
+                            st.text(effect["negative"] or "Insufficient evidence.")
+                        if effect.get("action"):
+                            st.markdown("**Before rollout**")
+                            st.text(effect["action"])
                 for first, second in item["links"]:
                     st.caption(f"Related policy clauses [{first}] and [{second}]")
     else:
@@ -359,7 +346,6 @@ def render_narrative(run: LearnedImpactRun) -> None:
         st.caption(f"Review questions generated using {run.generation_model}.")
         st.text(run.narrative)
 
-    clauses = sources.get("clauses", [])
     historical = sources.get("historical_outcomes", [])
     references = [
         f"[{item['source']}] {item['file']} · {item['reference']} · page {item['page']}"

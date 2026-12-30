@@ -2,7 +2,15 @@ import streamlit as st
 from sqlalchemy.orm import Session
 from database.impact_learning import list_runs
 from database.repository import get_workspace_reports
+from engines.generative_report import GROUNDED_BASIS
 from ui.impact_page import prediction_rows, render_department_overview, render_narrative
+
+
+def _use_proposed_change(workspace_id: int, change: str, department: str) -> None:
+    st.session_state["active_nav"] = "impact"
+    st.session_state[f"impact_view_{workspace_id}"] = "Predict"
+    st.session_state[f"impact_change_{workspace_id}"] = change
+    st.session_state[f"impact_department_{workspace_id}"] = department
 
 
 def render_history_page(db: Session, workspace_id: int):
@@ -16,9 +24,15 @@ def render_history_page(db: Session, workspace_id: int):
                 key=f"learned_history_{workspace_id}_{run.id}", on_change="rerun",
             ) as panel:
                 if panel.open:
-                    engine = f"Workspace model #{run.model_id}" if run.model_id is not None else "Pretrained local model"
+                    grounded = (run.narrative_sources or {}).get("basis") == GROUNDED_BASIS
+                    engine = "Indexed clause assessment" if grounded else "Earlier assessment"
                     st.caption(f"{engine} · {run.department}")
                     st.text(run.change_description)
+                    st.button(
+                        "Use this change again", key=f"reuse_impact_{run.id}",
+                        on_click=_use_proposed_change,
+                        args=(workspace_id, run.change_description, run.department or "All departments"),
+                    )
                     if run.model_id is not None:
                         render_department_overview(run.findings)
                     if run.narrative:
