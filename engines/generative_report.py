@@ -133,8 +133,8 @@ def _generate_impacts(change: str, sources: list[dict]) -> list[str]:
         "Give one specific improvement to that work and one burden directly caused by the changed requirement. "
         "Describe what becomes easier and what becomes harder. Use 'could' or 'may'. "
         "Keep other rules and schedules as stated in the clause. Avoid new obligations, activities, figures or legal conclusions. "
-        "Keep each effect and preparation step under 16 words. Use Not established when the effect is unclear. "
-        "Reply in five lines in this order: Benefit: ..., Risk: ..., Action: ..., Severity: Low/Medium/High, Role: ... "
+        "Keep each effect under 16 words. Use Not established when the effect is unclear. "
+        "Reply in four lines in this order: Benefit: ..., Risk: ..., Severity: Low/Medium/High, Role: ... "
         "For Role, copy a person or group named in the clause or say Department team."
     )
     messages = []
@@ -168,10 +168,19 @@ def _generate_impacts(change: str, sources: list[dict]) -> list[str]:
     return ["Benefit:" + text for text in _generate_text(messages, 85, continue_response=True)]
 
 
+def _rollout_check(source: dict) -> str:
+    comparison = source.get("comparison")
+    if comparison:
+        covered = f"Verify that one case covered by the proposal uses {comparison['after']}."
+    else:
+        covered = "Test the new requirement on one case covered by the proposal."
+    return f"{covered} Check that a case outside the proposal still follows its existing rule."
+
+
 def _parse_impact(change: str, source: dict, response: str) -> dict | None:
     fields = {}
     for line in response.replace("**", "").splitlines():
-        match = re.match(r"\s*[-*]?\s*(benefit|risk|action|severity|role)\s*:\s*(.+)", line, re.IGNORECASE)
+        match = re.match(r"\s*[-*]?\s*(benefit|risk|severity|role)\s*:\s*(.+)", line, re.IGNORECASE)
         if match:
             key, value = match.groups()
             fields.setdefault(key.lower(), value.strip())
@@ -180,7 +189,7 @@ def _parse_impact(change: str, source: dict, response: str) -> dict | None:
         number.replace(",", "") for number in re.findall(_number, f"{source['excerpt']} {change}")
     }
     effects = {}
-    for key in ("benefit", "risk", "action"):
+    for key in ("benefit", "risk"):
         value = fields.get(key, "").strip(" \"'")
         numbers = {number.replace(",", "") for number in re.findall(_number, value)}
         no_estimate = re.match(r"(?:there (?:is|are) )?no (?:clear |direct |significant )?(?:benefit|risk)\b", value, re.I)
@@ -204,7 +213,7 @@ def _parse_impact(change: str, source: dict, response: str) -> dict | None:
     severity = fields.get("severity", "").strip(". ").title()
     return {
         "source": source["source"], "role": role,
-        "positive": effects["benefit"], "negative": effects["risk"], "action": effects["action"],
+        "positive": effects["benefit"], "negative": effects["risk"], "action": _rollout_check(source),
         "severity": severity if severity in {"Low", "Medium", "High"} else None,
     }
 
@@ -254,5 +263,5 @@ def generate_grounded_assessment(change: str, clauses: list[dict]) -> tuple[str,
             lines.append("A related clause was found. A usable impact estimate was unavailable.")
 
     return "\n".join(lines), {
-        "basis": GROUNDED_BASIS, "clauses": ordered, "department_impacts": results,
+        "basis": GROUNDED_BASIS, "rollout_scope": "proposal", "clauses": ordered, "department_impacts": results,
     }

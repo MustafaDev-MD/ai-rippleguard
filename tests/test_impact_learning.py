@@ -58,7 +58,8 @@ class ImpactLearningTests(TestCase):
             patch.object(generative_report, "_generate_impacts") as generate,
         ):
             generate.return_value = [
-                "Benefit: Access older invoices.\nRisk: Store more records.\nAction: Check archive capacity.\n"
+                "Benefit: Access older invoices.\nRisk: Store more records.\n"
+                "Action: Apply the new 365-day policy to all financial documents.\n"
                 "Severity: Medium\nRole: Accounts payable staff",
                 "Benefit: Access older vendor records.\nRisk: Add 999 GB of storage.\n"
                 "Role: HR analysts\nCitation: C9",
@@ -73,9 +74,23 @@ class ImpactLearningTests(TestCase):
         self.assertIsNone(procurement["effects"][0]["negative"])
         self.assertNotIn("999 GB", narrative)
         self.assertNotIn("C9", narrative)
+        self.assertNotIn("all financial documents", narrative)
+        self.assertIn("365 days", finance["effects"][0]["action"])
+        self.assertIn("covered by the proposal", finance["effects"][0]["action"])
+        self.assertIn("outside the proposal", finance["effects"][0]["action"])
         source = sources["clauses"][0]
         self.assertEqual((source["file"], source["reference"], source["page"]), ("Finance.pdf", "REF-1", 1))
         self.assertEqual(source["comparison"], {"before": "90 days", "after": "365 days", "direction": "higher"})
+
+    def test_rollout_check_handles_a_proposal_without_a_numeric_change(self):
+        effect = generative_report._parse_impact(
+            "Require written approval for vendor onboarding.",
+            {"source": "C1", "department": "Procurement", "excerpt": "Procurement staff onboard vendors."},
+            "Benefit: Easier approval tracking.\nRisk: Additional review.\nAction: Extend approval to all purchases.",
+        )
+        self.assertIn("covered by the proposal", effect["action"])
+        self.assertIn("outside the proposal", effect["action"])
+        self.assertNotIn("all purchases", effect["action"])
 
     def test_unrelated_policy_produces_no_generated_estimate(self):
         with (

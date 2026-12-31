@@ -305,6 +305,10 @@ def render_narrative(run: LearnedImpactRun) -> None:
             st.caption("Local AI estimates based on the cited indexed clauses. Review the effects before rollout.")
             if not clauses:
                 st.info("No indexed clause supports this proposal. Add a relevant policy or clarify the rule being changed.")
+            elif sources.get("rollout_scope") == "proposal":
+                st.caption("Rollout checks use the scope of the proposed change.")
+            else:
+                st.warning("This report predates scoped rollout checks. Run the proposal again for updated guidance.")
         else:
             st.warning("This saved report came from the previous assessment engine. Run the change again for a source-linked assessment.")
         assessed = next((i for i, item in enumerate(sources["department_impacts"]) if item["effects"]), None)
